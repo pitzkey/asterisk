@@ -42,6 +42,7 @@
 #include "asterisk/uuid.h"
 #include "asterisk/pbx.h"
 #include "asterisk/taskprocessor.h"
+#include "asterisk/taskpool.h"
 #include "asterisk/causes.h"
 #include "asterisk/sdp_srtp.h"
 #include "asterisk/dsp.h"
@@ -52,10 +53,11 @@
 #include "asterisk/stream.h"
 #include "asterisk/vector.h"
 
+#include "res_pjsip_session/pjsip_session.h"
+
 #define SDP_HANDLER_BUCKETS 11
 
 #define MOD_DATA_ON_RESPONSE "on_response"
-#define MOD_DATA_NAT_HOOK "nat_hook"
 
 /* Most common case is one audio and one video stream */
 #define DEFAULT_NUM_SESSION_MEDIA 2
@@ -124,6 +126,13 @@ const char *ast_sip_session_get_name(const struct ast_sip_session *session)
 	} else {
 		return "unknown";
 	}
+}
+
+int ast_sip_can_present_connected_id(const struct ast_sip_session *session, const struct ast_party_id *id)
+{
+	return id->number.valid
+		&& (session->endpoint->id.trust_outbound
+		   || (ast_party_id_presentation(id) & AST_PRES_RESTRICTION) == AST_PRES_ALLOWED);
 }
 
 static int sdp_handler_list_cmp(void *obj, void *arg, int flags)
@@ -544,7 +553,6 @@ struct ast_sip_session_media *ast_sip_session_media_state_add(struct ast_sip_ses
 		session_media->remote_ice = session->endpoint->media.rtp.ice_support;
 		session_media->remote_rtcp_mux = session->endpoint->media.rtcp_mux;
 		session_media->keepalive_sched_id = -1;
-		session_media->timeout_sched_id = -1;
 		session_media->type = type;
 		session_media->stream_num = position;
 
@@ -761,6 +769,21 @@ static void remove_stream_from_bundle(struct ast_sip_session_media *session_medi
 	session_media->bundled = 0;
 }
 
+/*!
+ * \brief Determine whether a zero-port stream is offered for BUNDLE-only use.
+ *
+ * RFC 9143 permits an offerer to use a zero port together with the
+ * bundle-only attribute when the stream is to be accepted only as part of
+ * the associated BUNDLE group. A zero port without these conditions still
+ * means that the stream is disabled.
+ */
+static int is_bundle_only_stream(const struct ast_sip_session_media *session_media,
+	const struct pjmedia_sdp_media *stream)
+{
+	return !stream->desc.port && session_media->bundled
+		&& pjmedia_sdp_media_find_attr2(stream, "bundle-only", NULL);
+}
+
 static int handle_incoming_sdp(struct ast_sip_session *session, const pjmedia_sdp_session *sdp)
 {
 	int i;
@@ -789,6 +812,7 @@ static int handle_incoming_sdp(struct ast_sip_session *session, const pjmedia_sd
 		RAII_VAR(struct sdp_handler_list *, handler_list, NULL, ao2_cleanup);
 		struct ast_sip_session_media *session_media = NULL;
 		int res;
+		int bundle_only;
 		enum ast_media_type type;
 		struct ast_stream *stream = NULL;
 		pjmedia_sdp_media *remote_stream = sdp->media[i];
@@ -883,14 +907,25 @@ static int handle_incoming_sdp(struct ast_sip_session *session, const pjmedia_sd
 				 ast_sip_session_get_name(session));
 		}
 
-		/* If this stream is already declined mark it as such, or mark it as such if we've reached the limit */
-		if (!remote_stream->desc.port || is_stream_limitation_reached(type, session->endpoint, type_streams)) {
+		/* MID and BUNDLE membership must be known before interpreting a zero port. */
+		set_mid_and_bundle_group(session, session_media, sdp, remote_stream);
+		bundle_only = is_bundle_only_stream(session_media, remote_stream);
+
+		/* A zero port normally declines a stream. RFC 9143 defines an exception
+		 * for a bundled stream carrying the bundle-only attribute.
+		 */
+		if ((!remote_stream->desc.port && !bundle_only)
+			|| is_stream_limitation_reached(type, session->endpoint, type_streams)) {
 			remove_stream_from_bundle(session_media, stream);
 			SCOPE_EXIT_EXPR(continue, "%s: Declining incoming SDP media stream %s'\n",
 				ast_sip_session_get_name(session), ast_str_tmp(128, ast_stream_to_str(stream, &STR_TMP)));
 		}
 
-		set_mid_and_bundle_group(session, session_media, sdp, remote_stream);
+		if (bundle_only) {
+			ast_trace(-1, "%s: Accepting zero-port bundle-only SDP media stream %s\n",
+				ast_sip_session_get_name(session), ast_str_tmp(128, ast_stream_to_str(stream, &STR_TMP)));
+		}
+
 		set_remote_mslabel_and_stream_group(session, session_media, sdp, remote_stream, stream);
 
 		if (session_media->handler) {
@@ -1106,6 +1141,8 @@ static int handle_negotiated_sdp(struct ast_sip_session *session, const pjmedia_
 		SCOPE_EXIT_RTN_VALUE(-1, "Media stream count mismatch\n");
 	}
 
+	AST_VECTOR_RESET(&session->pending_media_state->read_callbacks, AST_VECTOR_ELEM_CLEANUP_NOOP);
+
 	for (i = 0; i < local->media_count; ++i) {
 		struct ast_sip_session_media *session_media;
 		struct ast_stream *stream;
@@ -1121,7 +1158,15 @@ static int handle_negotiated_sdp(struct ast_sip_session *session, const pjmedia_
 		 * the state to REMOVED, then our work here is done, so go ahead and move on
 		 * to the next stream.
 		 */
-		if (!remote->media[i]->desc.port) {
+		/*
+		 * A zero port in a remote answer declines the stream.  In an offer,
+		 * however, RFC 9143 permits a bundled stream to use port zero together
+		 * with a=bundle-only.  In that case, keep the stream if our local answer
+		 * accepted it with a non-zero port.
+		 */
+		if (!local->media[i]->desc.port
+			|| (!remote->media[i]->desc.port
+				&& !is_bundle_only_stream(session_media, remote->media[i]))) {
 			ast_stream_set_state(stream, AST_STREAM_STATE_REMOVED);
 			continue;
 		}
@@ -1383,6 +1428,19 @@ static void delayed_request_free(struct ast_sip_session_delayed_request *delay)
 	ast_free(delay);
 }
 
+/*
+ * Delayed requests own pending/active media states. Keep cleanup centralized so
+ * timeout-driven teardown releases the same state as normal session teardown.
+ */
+static void flush_delayed_requests(struct ast_sip_session *session)
+{
+	struct ast_sip_session_delayed_request *delay;
+
+	while ((delay = AST_LIST_REMOVE_HEAD(&session->delayed_requests, next))) {
+		delayed_request_free(delay);
+	}
+}
+
 /*!
  * \internal
  * \brief Send a delayed request
@@ -1418,6 +1476,8 @@ static int send_delayed_request(struct ast_sip_session *session, struct ast_sip_
 		delay->active_media_state = NULL;
 		SCOPE_EXIT_RTN_VALUE(res, "%s\n", ast_sip_session_get_name(session));
 	case DELAYED_METHOD_BYE:
+		/* The delayed BYE is being sent now; timeout cleanup is no longer needed. */
+		session->terminate_on_invite_timeout = 0;
 		ast_sip_session_terminate(session, 0);
 		SCOPE_EXIT_RTN_VALUE(0, "%s: Terminating session on delayed BYE\n", ast_sip_session_get_name(session));
 	}
@@ -1616,6 +1676,57 @@ static int delay_request(struct ast_sip_session *session,
 		AST_LIST_INSERT_TAIL(&session->delayed_requests, delay, next);
 	}
 	SCOPE_EXIT_RTN_VALUE(0);
+}
+
+/*
+ * A UAC re-INVITE that has received a provisional response may no longer have
+ * Timer B running. If its final response is malformed and rejected before
+ * transaction processing, invite_tsx can keep the session alive indefinitely.
+ * Arm PJPROJECT's INVITE timeout so delayed BYE cleanup has a bounded wait.
+ */
+static int set_outstanding_invite_timeout(struct ast_sip_session *session)
+{
+	pjsip_transaction *tsx;
+	pj_status_t status;
+
+	if (!session->inv_session || !session->inv_session->invite_tsx) {
+		return 0;
+	}
+
+	tsx = session->inv_session->invite_tsx;
+	if (tsx->role != PJSIP_ROLE_UAC || tsx->method.id != PJSIP_INVITE_METHOD
+		|| tsx->state >= PJSIP_TSX_STATE_COMPLETED) {
+		return 0;
+	}
+
+	status = pjsip_tsx_set_timeout(tsx, pjsip_cfg()->tsx.td);
+	if (status != PJ_SUCCESS && status != PJ_EEXISTS) {
+		char errmsg[PJ_ERR_MSG_SIZE];
+
+		pj_strerror(status, errmsg, sizeof(errmsg));
+		ast_log(LOG_WARNING, "%s: Failed to set timeout on outstanding INVITE transaction: %s\n",
+			ast_sip_session_get_name(session), errmsg);
+		return 0;
+	}
+
+	return 1;
+}
+
+/*
+ * PJPROJECT treats 408/481 on in-dialog UAC requests as dialog terminating.
+ * When that happens after our timeout, drop Asterisk's queued BYE instead of
+ * sending a duplicate BYE.
+ */
+static int uac_invite_tsx_terminates_dialog(pjsip_transaction *tsx)
+{
+	if (tsx->role != PJSIP_ROLE_UAC || tsx->method.id != PJSIP_INVITE_METHOD
+		|| tsx->state < PJSIP_TSX_STATE_COMPLETED) {
+		return 0;
+	}
+
+	return tsx->status_code == PJSIP_SC_CALL_TSX_DOES_NOT_EXIST
+		|| (tsx->status_code == PJSIP_SC_REQUEST_TIMEOUT
+			&& !pjsip_cfg()->endpt.keep_inv_after_tsx_timeout);
 }
 
 static pjmedia_sdp_session *generate_session_refresh_sdp(struct ast_sip_session *session)
@@ -1825,8 +1936,8 @@ end:
  * \brief Merge media states for a delayed session refresh
  *
  * \param session_name For log messages
- * \param delayed_pending_state The pending media state at the time the resuest was queued
- * \param delayed_active_state The active media state  at the time the resuest was queued
+ * \param delayed_pending_state The pending media state at the time the request was queued
+ * \param delayed_active_state The active media state at the time the request was queued
  * \param current_active_state The current active media state
  * \param run_post_validation Whether to run validation on the resulting media state or not
  *
@@ -2909,7 +3020,6 @@ static int datastore_cmp(void *obj, void *arg, int flags)
 static void session_destructor(void *obj)
 {
 	struct ast_sip_session *session = obj;
-	struct ast_sip_session_delayed_request *delay;
 
 #ifdef TEST_FRAMEWORK
 	/* We dup the endpoint ID in case the endpoint gets freed out from under us */
@@ -2944,9 +3054,7 @@ static void session_destructor(void *obj)
 	ast_sip_session_media_state_free(session->active_media_state);
 	ast_sip_session_media_state_free(session->pending_media_state);
 
-	while ((delay = AST_LIST_REMOVE_HEAD(&session->delayed_requests, next))) {
-		delayed_request_free(delay);
-	}
+	flush_delayed_requests(session);
 	ast_party_id_free(&session->id);
 	ao2_cleanup(session->endpoint);
 	ao2_cleanup(session->aor);
@@ -3060,13 +3168,11 @@ struct ast_sip_session *ast_sip_session_alloc(struct ast_sip_endpoint *endpoint,
 		 */
 		session->serializer = ast_sip_get_distributor_serializer(rdata);
 	} else {
-		char tps_name[AST_TASKPROCESSOR_MAX_NAME + 1];
-
-		/* Create name with seq number appended. */
-		ast_taskprocessor_build_name(tps_name, sizeof(tps_name), "pjsip/outsess/%s",
-			ast_sorcery_object_get_id(endpoint));
-
-		session->serializer = ast_sip_create_serializer(tps_name);
+		/*
+		 * This is an outgoing session, so we can just choose a serializer
+		 * from the distributor pool based on the dialog.
+		 */
+		session->serializer = ast_sip_get_distributor_serializer_dialog(inv_session->dlg);
 	}
 	if (!session->serializer) {
 		return NULL;
@@ -3116,115 +3222,14 @@ struct ast_sip_session *ast_sip_session_alloc(struct ast_sip_endpoint *endpoint,
 	return ret_session;
 }
 
-/*! \brief struct controlling the suspension of the session's serializer. */
-struct ast_sip_session_suspender {
-	ast_cond_t cond_suspended;
-	ast_cond_t cond_complete;
-	int suspended;
-	int complete;
-};
-
-static void sip_session_suspender_dtor(void *vdoomed)
-{
-	struct ast_sip_session_suspender *doomed = vdoomed;
-
-	ast_cond_destroy(&doomed->cond_suspended);
-	ast_cond_destroy(&doomed->cond_complete);
-}
-
-/*!
- * \internal
- * \brief Block the session serializer thread task.
- *
- * \param data Pushed serializer task data for suspension.
- *
- * \retval 0
- */
-static int sip_session_suspend_task(void *data)
-{
-	struct ast_sip_session_suspender *suspender = data;
-
-	ao2_lock(suspender);
-
-	/* Signal that the serializer task is now suspended. */
-	suspender->suspended = 1;
-	ast_cond_signal(&suspender->cond_suspended);
-
-	/* Wait for the serializer suspension to be completed. */
-	while (!suspender->complete) {
-		ast_cond_wait(&suspender->cond_complete, ao2_object_get_lockaddr(suspender));
-	}
-
-	ao2_unlock(suspender);
-	ao2_ref(suspender, -1);
-
-	return 0;
-}
-
 void ast_sip_session_suspend(struct ast_sip_session *session)
 {
-	struct ast_sip_session_suspender *suspender;
-	int res;
-
-	ast_assert(session->suspended == NULL);
-
-	if (ast_taskprocessor_is_task(session->serializer)) {
-		/* I am the session's serializer thread so I cannot suspend. */
-		return;
-	}
-
-	if (ast_taskprocessor_is_suspended(session->serializer)) {
-		/* The serializer already suspended. */
-		return;
-	}
-
-	suspender = ao2_alloc(sizeof(*suspender), sip_session_suspender_dtor);
-	if (!suspender) {
-		/* We will just have to hope that the system does not deadlock */
-		return;
-	}
-	ast_cond_init(&suspender->cond_suspended, NULL);
-	ast_cond_init(&suspender->cond_complete, NULL);
-
-	ao2_ref(suspender, +1);
-	res = ast_sip_push_task(session->serializer, sip_session_suspend_task, suspender);
-	if (res) {
-		/* We will just have to hope that the system does not deadlock */
-		ao2_ref(suspender, -2);
-		return;
-	}
-
-	session->suspended = suspender;
-
-	/* Wait for the serializer to get suspended. */
-	ao2_lock(suspender);
-	while (!suspender->suspended) {
-		ast_cond_wait(&suspender->cond_suspended, ao2_object_get_lockaddr(suspender));
-	}
-	ao2_unlock(suspender);
-
-	ast_taskprocessor_suspend(session->serializer);
+	ast_taskpool_serializer_suspend(session->serializer);
 }
 
 void ast_sip_session_unsuspend(struct ast_sip_session *session)
 {
-	struct ast_sip_session_suspender *suspender = session->suspended;
-
-	if (!suspender) {
-		/* Nothing to do */
-		return;
-	}
-	session->suspended = NULL;
-
-	/* Signal that the serializer task suspension is now complete. */
-	ao2_lock(suspender);
-	suspender->complete = 1;
-	ast_cond_signal(&suspender->cond_complete);
-	ao2_unlock(suspender);
-
-	ao2_ref(suspender, -1);
-
-	ast_taskprocessor_unsuspend(session->serializer);
+	ast_taskpool_serializer_unsuspend(session->serializer);
 }
 
 /*!
@@ -3337,6 +3342,12 @@ struct ast_sip_session *ast_sip_session_create_outgoing(struct ast_sip_endpoint 
 	struct ast_sip_session *ret_session;
 	SCOPE_ENTER(1, "%s %s Topology: %s\n", ast_sorcery_object_get_id(endpoint), request_user,
 		ast_str_tmp(256, ast_stream_topology_to_str(req_topology, &STR_TMP)));
+
+	if (ast_sip_session_check_supplement_create(endpoint, contact, location,
+			request_user, req_topology)) {
+		SCOPE_EXIT_RTN_VALUE(NULL, "%s: Session creation blocked by supplement\n",
+			ast_sorcery_object_get_id(endpoint));
+	}
 
 	/* If no location has been provided use the AOR list from the endpoint itself */
 	if (location || !contact) {
@@ -3472,6 +3483,17 @@ void ast_sip_session_terminate(struct ast_sip_session *session, int response)
 		response = 603;
 	}
 
+	/* We do this here instead of in hangup because everything should be
+	 * handled by the serializer. If, for some reason, something goes
+	 * wrong when hanging up and this never gets called, there are much
+	 * bigger problems going on
+	 */
+	if (session->rtp_timeout_sched_task) {
+		ast_sip_sched_task_cancel(session->rtp_timeout_sched_task);
+		ao2_ref(session->rtp_timeout_sched_task, -1);
+		session->rtp_timeout_sched_task = NULL;
+	}
+
 	/* The media sessions need to exist for the lifetime of the underlying channel
 	 * to ensure that anything (such as bridge_native_rtp) has access to them as
 	 * appropriate. Since ast_sip_session_terminate is called by chan_pjsip and other
@@ -3479,7 +3501,17 @@ void ast_sip_session_terminate(struct ast_sip_session *session, int response)
 	 * media sessions here.
 	 */
 	ast_sip_session_media_stats_save(session, session->active_media_state);
+	/* Publish the replacement under the channel lock used by media readers.
+	 * Reset the detached state after unlocking: stream teardown may wait for
+	 * scheduler callbacks that need the channel lock.
+	 */
+	if (session->channel) {
+		ast_channel_lock(session->channel);
+	}
 	SWAP(session->active_media_state, session->pending_media_state);
+	if (session->channel) {
+		ast_channel_unlock(session->channel);
+	}
 	ast_sip_session_media_state_reset(session->pending_media_state);
 
 	switch (session->inv_session->state) {
@@ -3508,22 +3540,26 @@ void ast_sip_session_terminate(struct ast_sip_session *session, int response)
 		if (session->inv_session->invite_tsx) {
 			ast_debug(3, "%s: Delay sending BYE because of outstanding transaction...\n",
 				ast_sip_session_get_name(session));
-			/* If this is delayed the only thing that will happen is a BYE request so we don't
-			 * actually need to store the response code for when it happens.
+			/*
+			 * If this is delayed the only thing that will happen is a BYE request, so
+			 * no response code needs to be stored. Queue the BYE as before, then arm
+			 * a transaction timeout so a malformed/lost final re-INVITE response
+			 * cannot leave the session and RTP state referenced forever.
 			 */
-			delay_request(session, NULL, NULL, NULL, 0, DELAYED_METHOD_BYE, NULL, NULL, 1);
+			if (delay_request(session, NULL, NULL, NULL, 0, DELAYED_METHOD_BYE, NULL, NULL, 1)) {
+				ast_log(LOG_ERROR, "%s: Unable to delay BYE request\n",
+					ast_sip_session_get_name(session));
+			} else if (set_outstanding_invite_timeout(session)) {
+				session->terminate_on_invite_timeout = 1;
+			}
 			break;
 		}
 		/* Fall through */
 	default:
 		status = pjsip_inv_end_session(session->inv_session, response, NULL, &packet);
 		if (status == PJ_SUCCESS && packet) {
-			struct ast_sip_session_delayed_request *delay;
-
 			/* Flush any delayed requests so they cannot overlap this transaction. */
-			while ((delay = AST_LIST_REMOVE_HEAD(&session->delayed_requests, next))) {
-				delayed_request_free(delay);
-			}
+			flush_delayed_requests(session);
 
 			if (packet->msg->type == PJSIP_RESPONSE_MSG) {
 				ast_sip_session_send_response(session, packet);
@@ -4122,11 +4158,6 @@ static void handle_new_invite_request(pjsip_rx_data *rdata)
 {
 	RAII_VAR(struct ast_sip_endpoint *, endpoint,
 			ast_pjsip_rdata_get_endpoint(rdata), ao2_cleanup);
-	static const pj_str_t identity_str = { "Identity", 8 };
-	const pj_str_t use_identity_header_str = {
-		AST_STIR_SHAKEN_RESPONSE_STR_USE_IDENTITY_HEADER,
-		strlen(AST_STIR_SHAKEN_RESPONSE_STR_USE_IDENTITY_HEADER)
-	};
 	pjsip_inv_session *inv_session = NULL;
 	struct ast_sip_session *session;
 	struct new_invite invite;
@@ -4135,14 +4166,6 @@ static void handle_new_invite_request(pjsip_rx_data *rdata)
 	SCOPE_ENTER(1, "Request: %s\n", res ? req_uri : "");
 
 	ast_assert(endpoint != NULL);
-
-	if ((endpoint->stir_shaken & AST_SIP_STIR_SHAKEN_VERIFY) &&
-		!ast_sip_rdata_get_header_value(rdata, identity_str)) {
-		pjsip_endpt_respond_stateless(ast_sip_get_pjsip_endpoint(), rdata,
-			AST_STIR_SHAKEN_RESPONSE_CODE_USE_IDENTITY_HEADER, &use_identity_header_str, NULL, NULL);
-		ast_debug(3, "No Identity header when we require one\n");
-		return;
-	}
 
 	inv_session = pre_session_setup(rdata, endpoint);
 	if (!inv_session) {
@@ -4658,6 +4681,10 @@ static int check_request_status(pjsip_inv_session *inv, pjsip_event *e)
 	struct ast_sip_session *session = inv->mod_data[session_module.id];
 	pjsip_transaction *tsx = e->body.tsx_state.tsx;
 
+	if (inv->state == PJSIP_INV_STATE_DISCONNECTED && inv->cancelling) {
+		return 0;
+	}
+
 	if (tsx->status_code != 503 && tsx->status_code != 408) {
 		return 0;
 	}
@@ -4999,6 +5026,13 @@ static void session_inv_on_tsx_state_changed(pjsip_inv_session *inv, pjsip_trans
 		if (cb) {
 			cb(session, e->body.tsx_state.src.rdata);
 		}
+		/* A received 408 or 481 terminates a BYE without a later timer callback. */
+		if (tsx->role == PJSIP_ROLE_UAC
+			&& tsx->method.id == PJSIP_BYE_METHOD
+			&& tsx->state == PJSIP_TSX_STATE_TERMINATED
+			&& session_end_if_disconnected(id, inv)) {
+			SCOPE_EXIT_RTN("Completed BYE\n");
+		}
 		break;
 	case PJSIP_EVENT_TRANSPORT_ERROR:
 	case PJSIP_EVENT_TIMER:
@@ -5015,6 +5049,17 @@ static void session_inv_on_tsx_state_changed(pjsip_inv_session *inv, pjsip_trans
 	case PJSIP_EVENT_TSX_STATE:
 		/* Inception? */
 		break;
+	}
+
+	if (session->terminate_on_invite_timeout && uac_invite_tsx_terminates_dialog(tsx)) {
+		/*
+		 * PJPROJECT already considers this dialog terminated; the delayed BYE is
+		 * obsolete and still owns media state that must be released.
+		 */
+		ast_debug(3, "%s: Flushing delayed requests because outstanding INVITE terminated dialog\n",
+			ast_sip_session_get_name(session));
+		flush_delayed_requests(session);
+		session->terminate_on_invite_timeout = 0;
 	}
 
 	if (AST_LIST_EMPTY(&session->delayed_requests)) {
@@ -5596,8 +5641,6 @@ static pjsip_inv_callback inv_callback = {
 static void session_outgoing_nat_hook(pjsip_tx_data *tdata, struct ast_sip_transport *transport)
 {
 	RAII_VAR(struct ast_sip_transport_state *, transport_state, ast_sip_get_transport_state(ast_sorcery_object_get_id(transport)), ao2_cleanup);
-	struct ast_sip_nat_hook *hook = ast_sip_mod_data_get(
-		tdata->mod_data, session_module.id, MOD_DATA_NAT_HOOK);
 	pjsip_sdp_info *sdp_info;
 	pjmedia_sdp_session *sdp;
 	pjsip_dialog *dlg = pjsip_tdata_get_dlg(tdata);
@@ -5605,10 +5648,9 @@ static void session_outgoing_nat_hook(pjsip_tx_data *tdata, struct ast_sip_trans
 	int stream;
 
 	/*
-	 * If there's no transport_state or body, or the hook
-	 * has already been run, just return.
+	 * If there's no transport_state or body, just return.
 	 */
-	if (ast_strlen_zero(transport->external_media_address) || !transport_state || hook || !tdata->msg->body) {
+	if (ast_strlen_zero(transport->external_media_address) || !transport_state || !tdata->msg->body) {
 		return;
 	}
 
@@ -5659,8 +5701,6 @@ static void session_outgoing_nat_hook(pjsip_tx_data *tdata, struct ast_sip_trans
 		}
 	}
 
-	/* We purposely do this so that the hook will not be invoked multiple times, ie: if a retransmit occurs */
-	ast_sip_mod_data_set(tdata->pool, tdata->mod_data, session_module.id, MOD_DATA_NAT_HOOK, nat_hook);
 }
 
 #ifdef TEST_FRAMEWORK
@@ -5702,7 +5742,6 @@ static struct ast_sip_session_media *test_media_add(
 	}
 
 	session_media->keepalive_sched_id = -1;
-	session_media->timeout_sched_id = -1;
 	session_media->type = type;
 	session_media->stream_num = position;
 	session_media->bundle_group = -1;
@@ -6243,6 +6282,8 @@ static int load_module(void)
 	ast_sip_register_service(&session_reinvite_module);
 	ast_sip_register_service(&outbound_invite_auth_module);
 
+	pjsip_reason_header_load();
+
 	ast_module_shutdown_ref(ast_module_info->self);
 #ifdef TEST_FRAMEWORK
 	AST_TEST_REGISTER(test_resolve_refresh_media_states);
@@ -6252,6 +6293,8 @@ static int load_module(void)
 
 static int unload_module(void)
 {
+	pjsip_reason_header_unload();
+
 #ifdef TEST_FRAMEWORK
 	AST_TEST_UNREGISTER(test_resolve_refresh_media_states);
 #endif

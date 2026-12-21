@@ -91,7 +91,15 @@ struct ast_sip_session_media {
 	pj_str_t transport;
 	/*! \brief Scheduler ID for RTP keepalive */
 	int keepalive_sched_id;
-	/*! \brief Scheduler ID for RTP timeout */
+	/*!
+	 * \deprecated Moved to a task on ast_sip_session
+	 * \version 24.1.0 deprecated
+	 * \version 23.7.0 deprecated
+	 * \version 22.13.0 deprecated
+	 * \version 20.23.0 deprecated
+	 * Scheduler ID for RTP timeout (XXX no longer set or used, see
+	 * rtp_timeout_sched_task in ast_sip_session instead, kept for ABI)
+	 */
 	int timeout_sched_id;
 	/*! \brief Stream is on hold by remote side */
 	unsigned int remotely_held:1;
@@ -195,7 +203,7 @@ struct ast_sip_session {
 	struct ao2_container *datastores;
 	/*! Serializer for tasks relating to this SIP session */
 	struct ast_taskprocessor *serializer;
-	/*! Non-null if the session serializer is suspended or being suspended. */
+	/*! \deprecated Non-null if the session serializer is suspended or being suspended. */
 	struct ast_sip_session_suspender *suspended;
 	/*! Requests that could not be sent due to current inv_session state */
 	AST_LIST_HEAD_NOLOCK(, ast_sip_session_delayed_request) delayed_requests;
@@ -217,6 +225,8 @@ struct ast_sip_session {
 	unsigned int defer_terminate:1;
 	/*! Termination requested while termination deferred */
 	unsigned int terminate_while_deferred:1;
+	/*! Transferhandling ari */
+	unsigned int transferhandling_ari:1;
 	/*! Deferred incoming re-invite */
 	pjsip_rx_data *deferred_reinvite;
 	/*! Current T.38 state */
@@ -233,6 +243,8 @@ struct ast_sip_session {
 	unsigned int moh_passthrough:1;
 	/*! Whether early media state has been confirmed through PRACK */
 	unsigned int early_confirmed:1;
+	/*! Delayed BYE is waiting behind a UAC INVITE with a fallback timeout */
+	unsigned int terminate_on_invite_timeout:1;
 	/*! DTMF mode to use with this session, from endpoint but can change */
 	enum ast_sip_dtmf_mode dtmf;
 	/*! Initial incoming INVITE Request-URI.  NULL otherwise. */
@@ -245,6 +257,8 @@ struct ast_sip_session {
 	enum ast_sip_session_call_direction call_direction;
 	/*! Originating Line Info (ANI II digits) */
 	int ani2;
+	/*! \brief The RTP timeout scheduler task for this session */
+	struct ast_sip_sched_task *rtp_timeout_sched_task;
 };
 
 typedef int (*ast_sip_session_request_creation_cb)(struct ast_sip_session *session, pjsip_tx_data *tdata);
@@ -362,6 +376,31 @@ struct ast_sip_session_supplement {
 	 * Defaults to AST_SIP_SESSION_BEFORE_MEDIA
 	 */
 	enum ast_sip_session_response_priority response_priority;
+	/*!
+	 * \brief Called before an outgoing session is created
+	 *
+	 * This is called before the session dialog is created and can be used to
+	 * block the creation of the session entirely.  A non-zero return value
+	 * prevents the session from being created.  The callback is called from
+	 * the global supplement list, not per-session, so the session does not
+	 * yet exist when this is called.
+	 *
+	 * \since 20.20.0
+	 * \since 22.10.0
+	 * \since 23.4.0
+	 *
+	 * \param endpoint The endpoint the outgoing session would be created for
+	 * \param contact The contact to use for the outgoing session, or NULL
+	 * \param location Name of the location to call, be it named location or explicit URI, or NULL
+	 * \param request_user Optional request user to place in the request URI, or NULL
+	 * \param req_topology The requested stream capabilities
+	 *
+	 * \retval non-zero Block session creation
+	 * \retval 0 Allow session creation
+	 */
+	int (*session_create)(struct ast_sip_endpoint *endpoint,
+		struct ast_sip_contact *contact, const char *location,
+		const char *request_user, struct ast_stream_topology *req_topology);
 };
 
 enum ast_sip_session_sdp_stream_defer {
@@ -622,6 +661,33 @@ void ast_sip_session_register_supplement_with_module(struct ast_module *module, 
  * \param supplement The supplement to unregister
  */
 void ast_sip_session_unregister_supplement(struct ast_sip_session_supplement *supplement);
+
+/*!
+ * \brief Check registered supplements for permission to create an outgoing session
+ *
+ * Iterates the global supplement list and calls any registered \c session_create
+ * callbacks.  The first callback to return a non-zero value stops the iteration
+ * and causes this function to return -1, blocking the session creation.
+ *
+ * This is called at the beginning of ast_sip_session_create_outgoing() before
+ * any dialog or invite session resources are allocated.
+ *
+ * \since 20.20.0
+ * \since 22.10.0
+ * \since 23.4.0
+ *
+ * \param endpoint The endpoint the outgoing session would be created for
+ * \param contact The contact to use for the outgoing session, or NULL
+ * \param location Name of the location to call, be it named location or explicit URI, or NULL
+ * \param request_user Optional request user to place in the request URI, or NULL
+ * \param req_topology The requested stream capabilities
+ *
+ * \retval 0 Session creation is allowed
+ * \retval -1 Session creation is blocked by a supplement
+ */
+int ast_sip_session_check_supplement_create(struct ast_sip_endpoint *endpoint,
+	struct ast_sip_contact *contact, const char *location,
+	const char *request_user, struct ast_stream_topology *req_topology);
 
 /*!
  * \brief Add supplements to a SIP session
@@ -962,5 +1028,30 @@ struct ast_sip_session_media *ast_sip_session_media_get_transport(struct ast_sip
  * \retval Channel name or endpoint name or "unknown"
  */
 const char *ast_sip_session_get_name(const struct ast_sip_session *session);
+
+/*!
+ * \brief Determines if the Connected Line info can be presented for this session
+ *
+ * \param session The session
+ * \param id The Connected Line info to evaluate
+ *
+ * \retval 1 The Connected Line info can be presented
+ * \retval 0 The Connected Line info cannot be presented
+ */
+int ast_sip_can_present_connected_id(const struct ast_sip_session *session, const struct ast_party_id *id);
+
+/*!
+ * \brief Adds a Reason header in the next reponse to an incoming INVITE
+ *
+ * \param session The session
+ * \param protocol Usually "SIP" but may be "STIR" for stir-shaken
+ * \param code SIP response code
+ * \param text Reason string
+ *
+ * \retval 0 the header is accepted
+ * \retval -1 the header is rejected
+ */
+int ast_sip_session_add_reason_header(struct ast_sip_session *session,
+	const char *protocol, int code, const char *text);
 
 #endif /* _RES_PJSIP_SESSION_H */

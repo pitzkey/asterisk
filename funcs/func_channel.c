@@ -49,6 +49,9 @@
 
 /*** DOCUMENTATION
 	<function name="CHANNELS" language="en_US">
+		<since>
+			<version>1.6.1.0</version>
+		</since>
 		<synopsis>
 			Gets the list of channels, optionally filtering by a regular expression.
 		</synopsis>
@@ -67,7 +70,6 @@
 		<since>
 			<version>16.22.0</version>
 			<version>18.8.0</version>
-			<version>19.0.0</version>
 		</since>
 		<synopsis>
 			Checks if the specified channel exists.
@@ -82,6 +84,9 @@
 		</description>
 	</function>
 	<function name="MASTER_CHANNEL" language="en_US">
+		<since>
+			<version>1.8.0</version>
+		</since>
 		<synopsis>
 			Gets or sets variables on the master channel
 		</synopsis>
@@ -94,6 +99,9 @@
 		</description>
 	</function>
 	<function name="CHANNEL" language="en_US">
+		<since>
+			<version>1.2.0</version>
+		</since>
 		<synopsis>
 			Gets/sets various pieces of information about the channel.
 		</synopsis>
@@ -114,6 +122,21 @@
 					</enum>
 					<enum name="accountcode">
 						<para>R/W the channel's account code.</para>
+					</enum>
+					<enum name="adsicpe">
+						<para>R/W The channel's support for ADSI (Analog Display Services Interface) CPE.</para>
+						<enumlist>
+							<enum name="available" />
+							<enum name="offhookonly" />
+							<enum name="unavailable" />
+							<enum name="unknown" />
+						</enumlist>
+					</enum>
+					<enum name="audiorawreadformat">
+						<para>R/O raw format currently being read from channel technology, before read translation.</para>
+					</enum>
+					<enum name="audiorawwriteformat">
+						<para>R/O raw format currently being written to channel technology, after write translation.</para>
 					</enum>
 					<enum name="audioreadformat">
 						<para>R/O format currently being read.</para>
@@ -273,6 +296,9 @@
 					<enum name="linkedid">
 						<para>R/O returns the linkedid if available, otherwise returns the uniqueid.</para>
 					</enum>
+					<enum name="tenantid">
+						<para>R/W The channel tenantid.</para>
+					</enum>
 					<enum name="max_forwards">
 						<para>R/W The maximum number of forwards allowed.</para>
 					</enum>
@@ -399,12 +425,35 @@ static int func_channel_read(struct ast_channel *chan, const char *function,
 			ast_copy_string(buf, ast_format_cap_get_names(tmpcap, &codec_buf), len);
 			ao2_ref(tmpcap, -1);
 		}
+	} else if (!strcasecmp(data, "audiorawreadformat")) {
+		locked_copy_string(chan, buf, ast_format_get_name(ast_channel_rawreadformat(chan)), len);
+	} else if (!strcasecmp(data, "audiorawwriteformat")) {
+		locked_copy_string(chan, buf, ast_format_get_name(ast_channel_rawwriteformat(chan)), len);
 	} else if (!strcasecmp(data, "audioreadformat")) {
 		locked_copy_string(chan, buf, ast_format_get_name(ast_channel_readformat(chan)), len);
 	} else if (!strcasecmp(data, "audiowriteformat")) {
 		locked_copy_string(chan, buf, ast_format_get_name(ast_channel_writeformat(chan)), len);
 	} else if (!strcasecmp(data, "tonezone") && ast_channel_zone(chan)) {
 		locked_copy_string(chan, buf, ast_channel_zone(chan)->country, len);
+	} else if (!strcasecmp(data, "adsicpe")) {
+		int adsi;
+		ast_channel_lock(chan);
+		adsi = ast_channel_adsicpe(chan);
+		ast_channel_unlock(chan);
+		switch (adsi) {
+		case AST_ADSI_AVAILABLE:
+			ast_copy_string(buf, "available", len);
+			break;
+		case AST_ADSI_UNAVAILABLE:
+			ast_copy_string(buf, "unavailable", len);
+			break;
+		case AST_ADSI_OFFHOOKONLY:
+			ast_copy_string(buf, "offhookonly", len);
+			break;
+		default:
+			ast_copy_string(buf, "unknown", len);
+			break;
+		}
 	} else if (!strcasecmp(data, "dtmf_features")) {
 		if (ast_bridge_features_ds_get_string(chan, buf, len)) {
 			buf[0] = '\0';
@@ -423,7 +472,8 @@ static int func_channel_read(struct ast_channel *chan, const char *function,
 		locked_copy_string(chan, buf,
 			ast_channel_hold_state(chan) == AST_CONTROL_HOLD ? "1" : "0", len);
 	} else if (!strcasecmp(data, "channeltype"))
-		locked_copy_string(chan, buf, ast_channel_tech(chan)->type, len);
+		locked_copy_string(chan, buf,
+			ast_channel_tech(chan) ? ast_channel_tech(chan)->type : "", len);
 	else if (!strcasecmp(data, "accountcode"))
 		locked_copy_string(chan, buf, ast_channel_accountcode(chan), len);
 	else if (!strcasecmp(data, "checkhangup")) {
@@ -565,6 +615,8 @@ static int func_channel_read(struct ast_channel *chan, const char *function,
 		}
 	} else if (!strcasecmp(data, "device_name")) {
 		ret = ast_channel_get_device_name(chan, buf, len);
+	} else if (!strcasecmp(data, "tenantid")) {
+		locked_copy_string(chan, buf, ast_channel_tenantid(chan), len);
 	} else if (!ast_channel_tech(chan) || !ast_channel_tech(chan)->func_channel_read || ast_channel_tech(chan)->func_channel_read(chan, function, data, buf, len)) {
 		ast_log(LOG_WARNING, "Unknown or unavailable item requested: '%s'\n", data);
 		ret = -1;
@@ -627,6 +679,23 @@ static int func_channel_write_real(struct ast_channel *chan, const char *functio
 			ast_channel_unlock(chan);
 			new_zone = ast_tone_zone_unref(new_zone);
 		}
+	} else if (!strcasecmp(data, "adsicpe")) {
+		int adsi;
+		if (!strcasecmp(value, "unknown")) {
+			adsi = AST_ADSI_UNKNOWN;
+		} else if (!strcasecmp(value, "available")) {
+			adsi = AST_ADSI_AVAILABLE;
+		} else if (!strcasecmp(value, "unavailable")) {
+			adsi = AST_ADSI_UNAVAILABLE;
+		} else if (!strcasecmp(value, "offhookonly")) {
+			adsi = AST_ADSI_OFFHOOKONLY;
+		} else {
+			ast_log(LOG_ERROR, "Unknown ADSI availability '%s'\n", value);
+			return -1;
+		}
+		ast_channel_lock(chan);
+		ast_channel_adsicpe_set(chan, adsi);
+		ast_channel_unlock(chan);
 	} else if (!strcasecmp(data, "dtmf_features")) {
 		ret = ast_bridge_features_ds_set_string(chan, value);
 	} else if (!strcasecmp(data, "callgroup")) {
@@ -737,7 +806,10 @@ static int func_channel_write_real(struct ast_channel *chan, const char *functio
 			ret = ast_max_forwards_set(chan, max_forwards);
 			ast_channel_unlock(chan);
 		}
-	} else if (!ast_channel_tech(chan)->func_channel_write
+	} else if (!strcasecmp(data, "tenantid")) {
+		ast_channel_tenantid_set(chan, value);
+	} else if (!ast_channel_tech(chan)
+		 || !ast_channel_tech(chan)->func_channel_write
 		 || ast_channel_tech(chan)->func_channel_write(chan, function, data, value)) {
 		ast_log(LOG_WARNING, "Unknown or unavailable item requested: '%s'\n",
 				data);

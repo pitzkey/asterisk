@@ -322,6 +322,11 @@ int __ast_pthread_mutex_lock(const char *filename, int lineno, const char *func,
 						/*** DOCUMENTATION
 							<managerEvent language="en_US" name="DeadlockStart">
 								<managerEventInstance class="EVENT_FLAG_SYSTEM">
+									<since>
+										<version>16.29.0</version>
+										<version>18.15.0</version>
+										<version>19.7.0</version>
+									</since>
 									<synopsis>Raised when a probable deadlock has started.
 									Delivery of this event is attempted but not guaranteed,
                                                                         and could fail for example if the manager itself is deadlocked.
@@ -503,6 +508,19 @@ int __ast_pthread_mutex_unlock(const char *filename, int lineno, const char *fun
 #endif /* DEBUG_THREADS */
 
 	res = pthread_mutex_unlock(&t->mutex);
+
+#ifndef DEBUG_THREADS
+	/*
+	 * An unlock failure (e.g. EPERM) means the mutex may stay locked.
+	 * The strcmp only runs when the unlock failed, so there is no
+	 * performance impact on normal unlocks. It avoids recursion if the
+	 * logger's own mutex fails to unlock.
+	 */
+	if (res && strcmp(filename, "logger.c")) {
+		ast_log(LOG_ERROR, "Failed to unlock mutex '%s' at %s:%d (%s): %s\n",
+			mutex_name, filename, lineno, func, strerror(res));
+	}
+#endif
 
 #ifdef DEBUG_THREADS
 	if (res) {

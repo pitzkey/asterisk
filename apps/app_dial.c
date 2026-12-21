@@ -50,6 +50,7 @@
 #include "asterisk/musiconhold.h"
 #include "asterisk/callerid.h"
 #include "asterisk/utils.h"
+#include "asterisk/conversions.h"
 #include "asterisk/app.h"
 #include "asterisk/causes.h"
 #include "asterisk/rtp_engine.h"
@@ -70,6 +71,9 @@
 
 /*** DOCUMENTATION
 	<application name="Dial" language="en_US">
+		<since>
+			<version>0.1.0</version>
+		</since>
 		<synopsis>
 			Attempt to connect to another device or endpoint and bridge the call.
 		</synopsis>
@@ -88,9 +92,13 @@
 				</argument>
 				<xi:include xpointer="xpointer(/docs/info[@name='Dial_Resource'])" />
 			</parameter>
-			<parameter name="timeout" required="false">
+			<parameter name="timeout" required="false" argsep="^">
 				<para>Specifies the number of seconds we attempt to dial the specified devices.</para>
 				<para>If not specified, this defaults to 136 years.</para>
+				<para>If a second argument is specified, this controls the number of seconds we attempt to dial the specified devices
+				without receiving early media or ringing. If neither progress, ringing, nor voice frames have been received when this
+				timeout expires, the call will be treated as a CHANUNAVAIL. This can be used to skip destinations that may not be responsive.</para>
+				<para>The timeouts need not be whole numbers; both arguments accept fractional seconds.</para>
 			</parameter>
 			<parameter name="options" required="false">
 				<optionlist>
@@ -161,6 +169,8 @@
 					<argument name="mfwink" />
 					<argument name="sfprogress" />
 					<argument name="sfwink" />
+					<argument name="dtmfduration" />
+					<argument name="dtmfinbetween" />
 					<para>Send the specified DTMF strings <emphasis>after</emphasis> the called
 					party has answered, but before the call gets bridged.  The
 					<replaceable>called</replaceable> DTMF string is sent to the called party, and the
@@ -178,6 +188,17 @@
 					If <replaceable>sfwink</replaceable> is specified, its SF is sent
 					to the called party immediately after receiving a <literal>WINK</literal> message.</para>
 					<para>See <literal>SendSF</literal> for valid digits.</para>
+					<para>If <replaceable>dtmfduration</replaceable> is specified, the default DTMF duration (100 ms)
+					for sending DTMF on answer, progress, etc. is overridden to this value. The minimum duration
+					is 100 ms and any value less than this will use the default duration.
+					If <replaceable>dtmfinbetween</replaceable> is specified, the default interdigit interval between sent
+					DTMF digits (250 ms) is overridden to this value. The minimum interval is 1 ms; specifying
+					0 will use the default interval.
+					If your destination supports receiving DTMF faster than the default sending rate, you can
+					set this option to speed up the DTMF transmission significantly. If transmitting inband,
+					the duration should not be lower than about 40 ms. However, if digits are being sent out
+					of band (e.g. over an IAX2 trunk, using RFC 2833, etc.), both values can be set very low
+					since the normal DSP limitations for detecting DTMF will not apply.</para>
 				</option>
 				<option name="E">
 					<para>Enable echoing of sent MF or SF digits back to caller (e.g. "hearpulsing").
@@ -208,7 +229,7 @@
 					and <emphasis>start</emphasis> execution at that location.</para>
 					<para>NOTE: Any channel variables you want the called channel to inherit from the caller channel must be
 					prefixed with one or two underbars ('_').</para>
-					<para>NOTE: Using this option from a GoSub() might not make sense as there would be no return points.</para>
+					<para>NOTE: Using this option from a Gosub() might not make sense as there would be no return points.</para>
 				</option>
 				<option name="g">
 					<para>Proceed with dialplan execution at the next priority in the current extension if the
@@ -581,7 +602,7 @@
 						nonexistent location, e.g. nonexistent DNS hostname.
 					</value>
 					<value name="CONGESTION">
-						Channel or switching congestion occured when routing the call.
+						Channel or switching congestion occurred when routing the call.
 						This can occur if there is a slow or no response from the remote end.
 					</value>
 					<value name="NOANSWER">
@@ -621,6 +642,9 @@
 		</see-also>
 	</application>
 	<application name="RetryDial" language="en_US">
+		<since>
+			<version>1.2.0</version>
+		</since>
 		<synopsis>
 			Place a call, retrying on failure allowing an optional exit extension.
 		</synopsis>
@@ -941,7 +965,7 @@ static void do_forward(struct chanlist *o, struct cause_args *num,
 	struct ast_channel *c = o->chan; /* the winner */
 	struct ast_channel *in = num->chan; /* the input channel */
 	char *stuff;
-	char *tech;
+	const char *tech;
 	int cause;
 	struct ast_party_caller caller;
 
@@ -1197,12 +1221,13 @@ static void set_duration_var(struct ast_channel *chan, const char *var_base, int
 }
 
 static struct ast_channel *wait_for_answer(struct ast_channel *in,
-	struct dial_head *out_chans, int *to, struct ast_flags64 *peerflags,
+	struct dial_head *out_chans, int *to_answer, int *to_progress, struct ast_flags64 *peerflags,
 	char *opt_args[],
 	struct privacy_args *pa,
 	const struct cause_args *num_in, int *result, char *dtmf_progress,
 	char *mf_progress, char *mf_wink,
 	char *sf_progress, char *sf_wink,
+	int dtmf_duration, int dtmf_inbetween,
 	const int hearpulsing,
 	const int ignore_cc,
 	struct ast_party_id *forced_clid, struct ast_party_id *stored_clid,
@@ -1210,7 +1235,8 @@ static struct ast_channel *wait_for_answer(struct ast_channel *in,
 {
 	struct cause_args num = *num_in;
 	int prestart = num.busy + num.congestion + num.nochan;
-	int orig = *to;
+	int orig_answer_to = *to_answer;
+	int orig_progress_to = *to_progress;
 	struct ast_channel *peer = NULL;
 	struct chanlist *outgoing = AST_LIST_FIRST(out_chans);
 	/* single is set if only one destination is enabled */
@@ -1238,7 +1264,7 @@ static struct ast_channel *wait_for_answer(struct ast_channel *in,
 				 * there is no point in continuing.  The bridge
 				 * will just fail if it gets that far.
 				 */
-				*to = -1;
+				*to_answer = -1;
 				strcpy(pa->status, "CONGESTION");
 				ast_channel_publish_dial(in, outgoing->chan, NULL, pa->status);
 				SCOPE_EXIT_RTN_VALUE(NULL, "%s: can't be made compat with %s\n",
@@ -1254,7 +1280,7 @@ static struct ast_channel *wait_for_answer(struct ast_channel *in,
 
 	is_cc_recall = ast_cc_is_recall(in, &cc_recall_core_id, NULL);
 
-	while ((*to = ast_remaining_ms(start, orig)) && !peer) {
+	while ((*to_answer = ast_remaining_ms(start, orig_answer_to)) && (*to_progress = ast_remaining_ms(start, orig_progress_to)) && !peer) {
 		struct chanlist *o;
 		int pos = 0; /* how many channels do we handle */
 		int numlines = prestart;
@@ -1280,13 +1306,16 @@ static struct ast_channel *wait_for_answer(struct ast_channel *in,
 			} else {
 				ast_verb(3, "No one is available to answer at this time (%d:%d/%d/%d)\n", numlines, num.busy, num.congestion, num.nochan);
 			}
-			*to = 0;
+			*to_answer = 0; /* Continue in the dialplan, since nobody answered */
 			if (is_cc_recall) {
 				ast_cc_failed(cc_recall_core_id, "Everyone is busy/congested for the recall. How sad");
 			}
 			SCOPE_EXIT_RTN_VALUE(NULL, "%s: No outgoing channels available\n", ast_channel_name(in));
 		}
-		winner = ast_waitfor_n(watchers, pos, to);
+
+		/* If progress timeout is active, use that if it's the shorter of the 2 timeouts. */
+		winner = ast_waitfor_n(watchers, pos, *to_progress > 0 && (*to_answer < 0 || *to_progress < *to_answer) ? to_progress : to_answer);
+
 		AST_LIST_TRAVERSE(out_chans, o, node) {
 			int res = 0;
 			struct ast_frame *f;
@@ -1363,7 +1392,7 @@ static struct ast_channel *wait_for_answer(struct ast_channel *in,
 					ast_channel_unlock(in);
 				}
 
-				do_forward(o, &num, peerflags, single, caller_entertained, &orig,
+				do_forward(o, &num, peerflags, single, caller_entertained, &orig_answer_to,
 					forced_clid, stored_clid);
 
 				if (o->chan) {
@@ -1500,6 +1529,8 @@ static struct ast_channel *wait_for_answer(struct ast_channel *in,
 					 * fine for ringing frames to get sent through.
 					 */
 					++num_ringing;
+					*to_progress = -1;
+					orig_progress_to = -1;
 					if (ignore_cc || cc_frame_received || num_ringing == numlines) {
 						ast_verb(3, "%s is ringing\n", ast_channel_name(c));
 						/* Setup early media if appropriate */
@@ -1543,6 +1574,8 @@ static struct ast_channel *wait_for_answer(struct ast_channel *in,
 							ast_indicate(in, AST_CONTROL_PROGRESS);
 						}
 					}
+					*to_progress = -1;
+					orig_progress_to = -1;
 					if (!sent_progress) {
 						struct timeval now, then;
 						int64_t diff;
@@ -1581,10 +1614,21 @@ static struct ast_channel *wait_for_answer(struct ast_channel *in,
 								"Sending DTMF '%s' to the called party as result of "
 								"receiving a PROGRESS message.\n",
 								dtmf_progress);
-							res |= ast_dtmf_stream(c, in, dtmf_progress, 250, 0);
+							res |= ast_dtmf_stream(c, in, dtmf_progress, dtmf_inbetween ? dtmf_inbetween : 250, dtmf_duration ? dtmf_duration : 0);
 						}
 						if (res) {
 							ast_log(LOG_WARNING, "Called channel %s hung up post-progress before all digits could be sent\n", ast_channel_name(c));
+							if (ast_channel_state(c) == AST_STATE_UP) {
+								/* The called channel answered while we were sending it digits, so the answer never got processed by app_dial.
+								 * The channel is dying now, but better to answer late than never? */
+								ast_debug(1, "Channel %s answered while we were sending it digits, answering %s retroactively\n", ast_channel_name(c), ast_channel_name(in));
+								/* Indicate answer supervision to the caller before we exit.
+								 * We're not going to bridge, but this way at least the CDRs are correct, etc. */
+								ast_raw_answer(in);
+								strcpy(pa->status, "ANSWER");
+							} else {
+								*to_answer = 0; /* Continue in the dialplan, since nobody answered */
+							}
 							goto wait_over;
 						}
 					}
@@ -1612,6 +1656,14 @@ static struct ast_channel *wait_for_answer(struct ast_channel *in,
 						}
 						if (res) {
 							ast_log(LOG_WARNING, "Called channel %s hung up post-wink before all digits could be sent\n", ast_channel_name(c));
+							if (ast_channel_state(c) == AST_STATE_UP) {
+								/* Same as in AST_CONTROL_PROGRESS */
+								ast_debug(1, "Channel %s answered while we were sending it digits, answering %s retroactively\n", ast_channel_name(c), ast_channel_name(in));
+								ast_raw_answer(in);
+								strcpy(pa->status, "ANSWER");
+							} else {
+								*to_answer = 0; /* Continue in the dialplan, since nobody answered */
+							}
 							goto wait_over;
 						}
 					}
@@ -1711,6 +1763,15 @@ static struct ast_channel *wait_for_answer(struct ast_channel *in,
 				case AST_CONTROL_PVT_CAUSE_CODE:
 					ast_indicate_data(in, AST_CONTROL_PVT_CAUSE_CODE, f->data.ptr, f->datalen);
 					break;
+				case AST_CONTROL_PLAYBACK_BEGIN:
+					if (!f->data.ptr) {
+						ast_log(LOG_WARNING, "Got playback begin directive without filename on %s\n", ast_channel_name(c));
+					} else {
+						const char *filename = f->data.ptr;
+						ast_verb(3, "Playing audio file %s on %s\n", filename, ast_channel_name(in));
+						ast_streamfile(in, filename, ast_channel_language(in));
+					}
+					break;
 				case -1:
 					if (single && !caller_entertained) {
 						ast_verb(3, "%s stopped sounds\n", ast_channel_name(c));
@@ -1719,7 +1780,7 @@ static struct ast_channel *wait_for_answer(struct ast_channel *in,
 					}
 					break;
 				default:
-					ast_debug(1, "Dunno what to do with control type %d\n", f->subclass.integer);
+					ast_debug(1, "Dunno what to do with control type %d on %s\n", f->subclass.integer, ast_channel_name(in));
 					break;
 				}
 				break;
@@ -1731,17 +1792,19 @@ static struct ast_channel *wait_for_answer(struct ast_channel *in,
 				if (caller_entertained) {
 					break;
 				}
+				*to_progress = -1;
+				orig_progress_to = -1;
 				/* Fall through */
 			case AST_FRAME_TEXT:
 				if (single && ast_write(in, f)) {
-					ast_log(LOG_WARNING, "Unable to write frametype: %u\n",
-						f->frametype);
+					ast_log(LOG_WARNING, "Unable to write frametype %u on %s\n",
+						f->frametype, ast_channel_name(in));
 				}
 				break;
 			case AST_FRAME_HTML:
 				if (single && !ast_test_flag64(outgoing, DIAL_NOFORWARDHTML)
 					&& ast_channel_sendhtml(in, f->subclass.integer, f->data.ptr, f->datalen) == -1) {
-					ast_log(LOG_WARNING, "Unable to send URL\n");
+					ast_log(LOG_WARNING, "Unable to send URL on %s\n", ast_channel_name(in));
 				}
 				break;
 			default:
@@ -1751,15 +1814,9 @@ static struct ast_channel *wait_for_answer(struct ast_channel *in,
 		} /* end for */
 		if (winner == in) {
 			struct ast_frame *f = ast_read(in);
-#if 0
-			if (f && (f->frametype != AST_FRAME_VOICE))
-				printf("Frame type: %d, %d\n", f->frametype, f->subclass);
-			else if (!f || (f->frametype != AST_FRAME_VOICE))
-				printf("Hangup received on %s\n", in->name);
-#endif
 			if (!f || ((f->frametype == AST_FRAME_CONTROL) && (f->subclass.integer == AST_CONTROL_HANGUP))) {
 				/* Got hung up */
-				*to = -1;
+				*to_answer = -1;
 				strcpy(pa->status, "CANCEL");
 				pa->canceled = 1;
 				publish_dial_end_event(in, out_chans, NULL, pa->status);
@@ -1780,29 +1837,30 @@ static struct ast_channel *wait_for_answer(struct ast_channel *in,
 				if (ast_test_flag64(peerflags, OPT_DTMF_EXIT)) {
 					const char *context;
 					ast_channel_lock(in);
-					context = pbx_builtin_getvar_helper(in, "EXITCONTEXT");
+					if ((context = pbx_builtin_getvar_helper(in, "EXITCONTEXT"))) {
+						context = ast_strdupa(context);
+					}
+					ast_channel_unlock(in);
 					if (onedigit_goto(in, context, (char) f->subclass.integer, 1)) {
 						ast_verb(3, "User hit %c to disconnect call.\n", f->subclass.integer);
-						*to = 0;
+						*to_answer = 0;
 						*result = f->subclass.integer;
 						strcpy(pa->status, "CANCEL");
 						pa->canceled = 1;
 						publish_dial_end_event(in, out_chans, NULL, pa->status);
 						ast_frfree(f);
-						ast_channel_unlock(in);
 						if (is_cc_recall) {
 							ast_cc_completed(in, "CC completed, but the caller used DTMF to exit");
 						}
 						SCOPE_EXIT_RTN_VALUE(NULL, "%s: Caller pressed %c to end call\n",
 							ast_channel_name(in), f->subclass.integer);
 					}
-					ast_channel_unlock(in);
 				}
 
 				if (ast_test_flag64(peerflags, OPT_CALLER_HANGUP) &&
 					detect_disconnect(in, f->subclass.integer, &featurecode)) {
 					ast_verb(3, "User requested call disconnect.\n");
-					*to = 0;
+					*to_answer = 0;
 					strcpy(pa->status, "CANCEL");
 					pa->canceled = 1;
 					publish_dial_end_event(in, out_chans, NULL, pa->status);
@@ -1826,7 +1884,7 @@ static struct ast_channel *wait_for_answer(struct ast_channel *in,
 					/* Forward HTML stuff */
 					if (!ast_test_flag64(o, DIAL_NOFORWARDHTML)
 						&& ast_channel_sendhtml(o->chan, f->subclass.integer, f->data.ptr, f->datalen) == -1) {
-						ast_log(LOG_WARNING, "Unable to send URL\n");
+						ast_log(LOG_WARNING, "Unable to send URL on %s\n", ast_channel_name(o->chan));
 					}
 					break;
 				case AST_FRAME_VIDEO:
@@ -1845,8 +1903,8 @@ static struct ast_channel *wait_for_answer(struct ast_channel *in,
 				case AST_FRAME_DTMF_BEGIN:
 				case AST_FRAME_DTMF_END:
 					if (ast_write(o->chan, f)) {
-						ast_log(LOG_WARNING, "Unable to forward frametype: %u\n",
-							f->frametype);
+						ast_log(LOG_WARNING, "Unable to forward frametype %u on %s\n",
+							f->frametype, ast_channel_name(o->chan));
 					}
 					break;
 				case AST_FRAME_CONTROL:
@@ -1912,9 +1970,18 @@ skip_frame:;
 	}
 
 wait_over:
-	if (!*to || ast_check_hangup(in)) {
-		ast_verb(3, "Nobody picked up in %d ms\n", orig);
+	if (!*to_answer || ast_check_hangup(in)) {
+		if (orig_answer_to != -1) {
+			ast_verb(3, "Nobody picked up in %d ms\n", orig_answer_to);
+		} else {
+			ast_verb(3, "Call terminated without answer\n");
+		}
 		publish_dial_end_event(in, out_chans, NULL, "NOANSWER");
+	} else if (!*to_progress) {
+		ast_verb(3, "No early media received in %d ms\n", orig_progress_to);
+		publish_dial_end_event(in, out_chans, NULL, "CHANUNAVAIL");
+		strcpy(pa->status, "CHANUNAVAIL");
+		*to_answer = 0; /* Reset to prevent hangup */
 	}
 
 	if (is_cc_recall) {
@@ -2286,7 +2353,7 @@ static int dial_exec_full(struct ast_channel *chan, const char *data, struct ast
 	struct chanlist *outgoing;
 	struct chanlist *tmp;
 	struct ast_channel *peer = NULL;
-	int to; /* timeout */
+	int to_answer, to_progress; /* timeouts */
 	struct cause_args num = { chan, 0, 0, 0 };
 	int cause, hanguptreecause = -1;
 
@@ -2295,6 +2362,7 @@ static int dial_exec_full(struct ast_channel *chan, const char *data, struct ast
 	char *dtmfcalled = NULL, *dtmfcalling = NULL, *dtmf_progress = NULL;
 	char *mf_progress = NULL, *mf_wink = NULL;
 	char *sf_progress = NULL, *sf_wink = NULL;
+	int dtmf_duration = 0, dtmf_inbetween = 0;
 	struct privacy_args pa = {
 		.sentringing = 0,
 		.privdb_val = 0,
@@ -2431,13 +2499,25 @@ static int dial_exec_full(struct ast_channel *chan, const char *data, struct ast
 	}
 
 	if (ast_test_flag64(&opts, OPT_SENDDTMF) && !ast_strlen_zero(opt_args[OPT_ARG_SENDDTMF])) {
-		sf_wink = opt_args[OPT_ARG_SENDDTMF];
-		dtmfcalled = strsep(&sf_wink, ":");
-		dtmfcalling = strsep(&sf_wink, ":");
-		dtmf_progress = strsep(&sf_wink, ":");
-		mf_progress = strsep(&sf_wink, ":");
-		mf_wink = strsep(&sf_wink, ":");
-		sf_progress = strsep(&sf_wink, ":");
+		char *next, *tmp;
+		next = opt_args[OPT_ARG_SENDDTMF];
+		dtmfcalled = strsep(&next, ":");
+		dtmfcalling = strsep(&next, ":");
+		dtmf_progress = strsep(&next, ":");
+		mf_progress = strsep(&next, ":");
+		mf_wink = strsep(&next, ":");
+		sf_progress = strsep(&next, ":");
+		sf_wink = strsep(&next, ":");
+		tmp = strsep(&next, ":");
+		if (!ast_strlen_zero(tmp) && (ast_str_to_int(tmp, &dtmf_duration) || dtmf_duration < 0)) {
+			ast_log(LOG_WARNING, "Invalid DTMF duration %s\n", tmp);
+			dtmf_duration = 0;
+		}
+		tmp = next;
+		if (!ast_strlen_zero(tmp) && (ast_str_to_int(tmp, &dtmf_inbetween) || dtmf_inbetween < 0)) {
+			ast_log(LOG_WARNING, "Invalid DTMF interdigit interval %s\n", tmp);
+			dtmf_inbetween = 0;
+		}
 	}
 
 	if (ast_test_flag64(&opts, OPT_DURATION_LIMIT) && !ast_strlen_zero(opt_args[OPT_ARG_DURATION_LIMIT])) {
@@ -2897,14 +2977,32 @@ static int dial_exec_full(struct ast_channel *chan, const char *data, struct ast
 	AST_LIST_TRAVERSE_SAFE_END;
 
 	if (ast_strlen_zero(args.timeout)) {
-		to = -1;
+		to_answer = -1;
+		to_progress = -1;
 	} else {
-		to = atoi(args.timeout);
-		if (to > 0)
-			to *= 1000;
-		else {
-			ast_log(LOG_WARNING, "Invalid timeout specified: '%s'. Setting timeout to infinite\n", args.timeout);
-			to = -1;
+		double tmp;
+		char *anstimeout = strsep(&args.timeout, "^");
+		if (!ast_strlen_zero(anstimeout)) {
+			if (sscanf(anstimeout, "%30lf", &tmp) == 1 && tmp > 0) {
+				to_answer = tmp * 1000;
+				ast_debug(3, "Dial timeout set to %d ms\n", to_answer);
+			} else {
+				ast_log(LOG_WARNING, "Invalid answer timeout specified: '%s'. Setting timeout to infinite\n", anstimeout);
+				to_answer = -1;
+			}
+		} else {
+			to_answer = -1;
+		}
+		if (!ast_strlen_zero(args.timeout)) {
+			if (sscanf(args.timeout, "%30lf", &tmp) == 1 && tmp > 0) {
+				to_progress = tmp * 1000;
+				ast_debug(3, "Dial progress timeout set to %d ms\n", to_progress);
+			} else {
+				ast_log(LOG_WARNING, "Invalid progress timeout specified: '%s'. Setting timeout to infinite\n", args.timeout);
+				to_progress = -1;
+			}
+		} else {
+			to_progress = -1;
 		}
 	}
 
@@ -2944,15 +3042,17 @@ static int dial_exec_full(struct ast_channel *chan, const char *data, struct ast
 		}
 	}
 
-	peer = wait_for_answer(chan, &out_chans, &to, peerflags, opt_args, &pa, &num, &result,
-		dtmf_progress, mf_progress, mf_wink, sf_progress, sf_wink,
+	peer = wait_for_answer(chan, &out_chans, &to_answer, &to_progress, peerflags, opt_args, &pa, &num, &result,
+		dtmf_progress, mf_progress, mf_wink, sf_progress, sf_wink, dtmf_duration, dtmf_inbetween,
 		(ast_test_flag64(&opts, OPT_HEARPULSING) ? 1 : 0),
 		ignore_cc, &forced_clid, &stored_clid, &config);
 
 	if (!peer) {
 		if (result) {
-			res = result;
-		} else if (to) { /* Musta gotten hung up */
+			res = result; /* User entered a DTMF digit that matched a context */
+		} else if (to_answer) { /* Musta gotten hung up */
+			/* This does not necessarily mean that we dialed without a timeout.
+			 * to_answer is (ab)used by wait_for_answer to to indicate whether or we should continue in the dialplan or exit. */
 			res = -1;
 		} else { /* Nobody answered, next please? */
 			res = 0;
@@ -3282,11 +3382,11 @@ static int dial_exec_full(struct ast_channel *chan, const char *data, struct ast
 			}
 			if (!ast_strlen_zero(dtmfcalled)) {
 				ast_verb(3, "Sending DTMF '%s' to the called party.\n", dtmfcalled);
-				res = ast_dtmf_stream(peer, chan, dtmfcalled, 250, 0);
+				res = ast_dtmf_stream(peer, chan, dtmfcalled, dtmf_inbetween ? dtmf_inbetween : 250, dtmf_duration ? dtmf_duration : 0);
 			}
 			if (!ast_strlen_zero(dtmfcalling)) {
 				ast_verb(3, "Sending DTMF '%s' to the calling party.\n", dtmfcalling);
-				res = ast_dtmf_stream(chan, peer, dtmfcalling, 250, 0);
+				res = ast_dtmf_stream(chan, peer, dtmfcalling, dtmf_inbetween ? dtmf_inbetween : 250, dtmf_duration ? dtmf_duration : 0);
 			}
 		}
 
@@ -3562,5 +3662,4 @@ AST_MODULE_INFO(ASTERISK_GPL_KEY, AST_MODFLAG_DEFAULT, "Dialing Application",
 	.support_level = AST_MODULE_SUPPORT_CORE,
 	.load = load_module,
 	.unload = unload_module,
-	.requires = "ccss",
 );

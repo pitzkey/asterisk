@@ -101,57 +101,163 @@ static int send_keepalive(const void *data)
 	return (keepalive - interval) * 1000;
 }
 
-/*! \brief Check whether RTP is being received or not */
-static int rtp_check_timeout(const void *data)
+/*!
+ * \brief Get the lowest positive value between rtp.timeout and rtp.timeout_hold, zero otherwise
+ *
+ * \note Assumes session has been NULL-checked beforehand
+ */
+static int get_lowest_rtp_timeout(struct ast_sip_session *session)
 {
-	struct ast_sip_session_media *session_media = (struct ast_sip_session_media *)data;
-	struct ast_rtp_instance *rtp = session_media->rtp;
-	struct ast_channel *chan;
-	int elapsed;
+	if (session->endpoint->media.rtp.timeout > 0 && session->endpoint->media.rtp.timeout_hold > 0) {
+		return session->endpoint->media.rtp.timeout < session->endpoint->media.rtp.timeout_hold ?
+			session->endpoint->media.rtp.timeout : session->endpoint->media.rtp.timeout_hold;
+	} else if (session->endpoint->media.rtp.timeout > 0) {
+		return session->endpoint->media.rtp.timeout;
+	} else if (session->endpoint->media.rtp.timeout_hold > 0) {
+		return session->endpoint->media.rtp.timeout_hold;
+	} else {
+		return 0;
+	}
+}
+
+/*! \brief Check whether RTP is being received on any RTP instance in the session or not */
+static int rtp_check_timeout(void *data)
+{
+	struct ast_sip_session_media_state *media_state;
+	int i;
 	int now;
-	int timeout;
+	int lowest_timeout_ms = -1; /* The lowest non-zero timeout to reschedule for */
+	int lowest_elapsed = -1; /* The lowest elapsed time if we did not receive RTP on any instance */
+	int schedule_again = 0; /* Set if we should reschedule this task; canceled otherwise */
+	int rtp_count = 0; /* Tracks the number of RTP instances that are present */
+	struct ast_sip_session *session = data;
 
-	if (!rtp) {
-		return 0;
-	}
+	/* The scheduled task will be cleaned up by session termination */
 
-	chan = ast_channel_get_by_name(ast_rtp_instance_get_channel_id(rtp));
-	if (!chan) {
-		return 0;
-	}
-
-	/* Store these values locally to avoid multiple function calls */
-	now = time(NULL);
-	timeout = ast_rtp_instance_get_timeout(rtp);
-
-	/* If the channel is not in UP state or call is redirected
-	 * outside Asterisk return for later check.
+	/* Check if the session is terminated or not. inv_session should never be NULL here
+	 * due to it only being assigned when a session is allocated, and cleaned up in the
+	 * session destructor.
 	 */
-	if (ast_channel_state(chan) != AST_STATE_UP || !ast_sockaddr_isnull(&session_media->direct_media_addr)) {
-		/* Avoiding immediately disconnect after channel up or direct media has been stopped */
-		ast_rtp_instance_set_last_rx(rtp, now);
-		ast_channel_unref(chan);
-		/* Recheck after half timeout for avoiding possible races
-		* and faster reacting to cases while there is no an RTP at all.
-		*/
-		return timeout * 500;
+	if (session->inv_session && session->inv_session->state == PJSIP_INV_STATE_DISCONNECTED) {
+		return 0;
 	}
 
-	elapsed = now - ast_rtp_instance_get_last_rx(rtp);
-	if (elapsed < timeout) {
-		ast_channel_unref(chan);
-		return (timeout - elapsed) * 1000;
+	if (!session->channel) {
+		return 0;
 	}
 
-	ast_log(LOG_NOTICE, "Disconnecting channel '%s' for lack of %s RTP activity in %d seconds\n",
-		ast_channel_name(chan), ast_codec_media_type2str(session_media->type), elapsed);
+	media_state = session->active_media_state;
+	if (!media_state) {
+		return 0;
+	}
 
-	ast_channel_lock(chan);
-	ast_channel_hangupcause_set(chan, AST_CAUSE_REQUESTED_CHAN_UNAVAIL);
-	ast_channel_unlock(chan);
+	now = time(NULL);
 
-	ast_softhangup(chan, AST_SOFTHANGUP_DEV);
-	ast_channel_unref(chan);
+	for (i = 0; i < AST_VECTOR_SIZE(&media_state->sessions); i++) {
+		struct ast_sip_session_media *session_media;
+		struct ast_rtp_instance *rtp;
+		int elapsed;
+		int timeout;
+
+		session_media = AST_VECTOR_GET(&media_state->sessions, i);
+		if (!session_media) {
+			continue;
+		}
+
+		rtp = session_media->rtp;
+		if (!rtp) {
+			continue;
+		}
+		rtp_count++;
+
+		timeout = ast_rtp_instance_get_timeout(rtp);
+		/* Keep checking the other RTP instances to see if there is a timeout value to use,
+		 * otherwise we will schedule again using a timeout value on the session itself.
+		 */
+		if (timeout <= 0) {
+			schedule_again = 1;
+			continue;
+		}
+
+		/* If the call is redirected outside Asterisk or the channel state
+		 * isn't UP, use half the timeout as the current timeout value to check
+		 * for smallest timeout to avoid possible races and faster reacting to
+		 * cases when there is no RTP at all.
+		 */
+		if (ast_channel_state(session->channel) != AST_STATE_UP || !ast_sockaddr_isnull(&session_media->direct_media_addr)) {
+			/* Avoiding immediate disconnect after channel up or direct media has been stopped */
+			ast_rtp_instance_set_last_rx(rtp, now);
+			schedule_again = 1;
+			/* Only use half the timeout value (timeout * 1000 / 2) */
+			timeout *= 500;
+
+			/* If no timeout or this timeout is less than the lowest timeout so far, use it */
+			if (lowest_timeout_ms == -1 || timeout < lowest_timeout_ms) {
+				lowest_timeout_ms = timeout;
+			}
+		} else {
+			elapsed = now - ast_rtp_instance_get_last_rx(rtp);
+			if (elapsed < timeout) {
+				/* Use the timeout minus whatever time has gone over the timeout
+				 * value as the reschedule timeout.
+				 */
+				timeout = (timeout - elapsed) * 1000;
+				schedule_again = 1;
+
+				/* If no lowest timeout or this timeout is less than the lowest timeout so
+				 * far, use it. We only do this when RTP has actually been received within
+				 * the timeout window, otherwise we would get some crazy numbers for the
+				 * timeout if, for instance, another stream was on hold and this one had
+				 * not received RTP for a while.
+				 */
+				if (lowest_timeout_ms == -1 || timeout < lowest_timeout_ms) {
+					lowest_timeout_ms = timeout;
+				}
+			} else {
+				/* Update lowest elapsed time for disconnect log message below */
+				if (lowest_elapsed == -1 || elapsed < lowest_elapsed) {
+					lowest_elapsed = elapsed;
+				}
+			}
+		}
+	}
+
+	/* If there were no RTP instances to check, go ahead and reschedule.
+	 * This prevents cases where RTP started and then stopped (such as
+	 * switching over to T.38) but we don't want to terminate the call.
+	 */
+	if (!rtp_count) {
+		schedule_again = 1;
+	}
+
+	/* If we didn't get a timeout value greater than 0, use the lowest
+	 * non-zero timeout value between rtp.timeout and rtp.timeout_hold.
+	 */
+	if (lowest_timeout_ms <= 0) {
+		lowest_timeout_ms = get_lowest_rtp_timeout(session);
+		lowest_timeout_ms *= 1000;
+
+		/* If, for some reason, neither RTP timeout value is greater than 0, we can't reschedule.
+		 * This should be impossible because the endpoint can't change during the session and if
+		 * we are at this point, a timeout must have been configured.
+		 */
+		if (lowest_timeout_ms <= 0) {
+			schedule_again = 0;
+		}
+	}
+
+	if (schedule_again) {
+		return lowest_timeout_ms;
+	}
+
+	ast_log(LOG_NOTICE, "Disconnecting channel '%s' for lack of RTP activity in %d seconds\n",
+		ast_channel_name(session->channel), lowest_elapsed);
+
+	ast_channel_lock(session->channel);
+	ast_channel_hangupcause_set(session->channel, AST_CAUSE_REQUESTED_CHAN_UNAVAIL);
+	ast_channel_unlock(session->channel);
+
+	ast_softhangup(session->channel, AST_SOFTHANGUP_DEV);
 
 	return 0;
 }
@@ -267,9 +373,25 @@ static int create_rtp(struct ast_sip_session *session, struct ast_sip_session_me
 		}
 	}
 
-	if (!(session_media->rtp = ast_rtp_instance_new(session->endpoint->media.rtp.engine, sched, media_address, NULL))) {
-		ast_log(LOG_ERROR, "Unable to create RTP instance using RTP engine '%s'\n", session->endpoint->media.rtp.engine);
-		return -1;
+	if (session->endpoint->media.rtp.port_start && session->endpoint->media.rtp.port_end) {
+		struct ast_rtp_instance_options options = {
+			.port_start = session->endpoint->media.rtp.port_start,
+			.port_end = session->endpoint->media.rtp.port_end,
+		};
+		if (!(session_media->rtp = ast_rtp_instance_new_with_options(
+				session->endpoint->media.rtp.engine, sched, media_address, NULL,
+				&options))) {
+			ast_log(LOG_ERROR, "Unable to create RTP instance using RTP engine '%s' with port range %u-%u\n",
+				session->endpoint->media.rtp.engine,
+				session->endpoint->media.rtp.port_start,
+				session->endpoint->media.rtp.port_end);
+			return -1;
+		}
+	} else {
+		if (!(session_media->rtp = ast_rtp_instance_new(session->endpoint->media.rtp.engine, sched, media_address, NULL))) {
+			ast_log(LOG_ERROR, "Unable to create RTP instance using RTP engine '%s'\n", session->endpoint->media.rtp.engine);
+			return -1;
+		}
 	}
 
 	ast_rtp_instance_set_prop(session_media->rtp, AST_RTP_PROPERTY_NAT, session->endpoint->media.rtp.symmetric);
@@ -344,6 +466,14 @@ static void get_codecs(struct ast_sip_session *session, const struct pjmedia_sdp
 
 		ast_copy_pj_str(name, &rtpmap->enc_name, sizeof(name));
 		if (strcmp(name, "telephone-event") == 0) {
+			if (tel_event == 0) {
+				int dtmf_rate = 0, dtmf_code = 0;
+				char dtmf_pt[8];
+				ast_copy_pj_str(dtmf_pt, &rtpmap->pt, sizeof(dtmf_pt));
+				dtmf_code = atoi(dtmf_pt);
+				dtmf_rate = rtpmap->clock_rate;
+				ast_rtp_codecs_set_preferred_dtmf_format(codecs, dtmf_code, dtmf_rate);
+			}
 			tel_event++;
 		}
 
@@ -384,9 +514,14 @@ static void get_codecs(struct ast_sip_session *session, const struct pjmedia_sdp
 		}
 	}
 
-	if (!tel_event && (session->dtmf == AST_SIP_DTMF_AUTO)) {
-		ast_rtp_instance_dtmf_mode_set(session_media->rtp, AST_RTP_DTMF_MODE_INBAND);
-		ast_rtp_instance_set_prop(session_media->rtp, AST_RTP_PROPERTY_DTMF, 0);
+	if (session->dtmf == AST_SIP_DTMF_AUTO) {
+		if  (tel_event) {
+			ast_rtp_instance_dtmf_mode_set(session_media->rtp, AST_RTP_DTMF_MODE_RFC2833);
+			ast_rtp_instance_set_prop(session_media->rtp, AST_RTP_PROPERTY_DTMF, 1);
+		} else {
+			ast_rtp_instance_dtmf_mode_set(session_media->rtp, AST_RTP_DTMF_MODE_INBAND);
+			ast_rtp_instance_set_prop(session_media->rtp, AST_RTP_PROPERTY_DTMF, 0);
+		}
 	}
 
 	if (session->dtmf == AST_SIP_DTMF_AUTO_INFO) {
@@ -410,6 +545,150 @@ static void get_codecs(struct ast_sip_session *session, const struct pjmedia_sdp
 	}
 
 	SCOPE_EXIT_RTN();
+}
+
+
+/*! \brief Determine whether a payload type is already advertised in a BUNDLE group. */
+static int bundle_payload_type_used(struct ast_sip_session *session,
+	const pjmedia_sdp_session *sdp, const pjmedia_sdp_media *media,
+	int bundle_group, int payload)
+{
+	int media_index;
+
+	for (media_index = 0; media_index < sdp->media_count; ++media_index) {
+		struct ast_sip_session_media *other_session_media;
+		int format_index;
+
+		if (media_index >= AST_VECTOR_SIZE(&session->pending_media_state->sessions)) {
+			break;
+		}
+
+		other_session_media = AST_VECTOR_GET(&session->pending_media_state->sessions, media_index);
+		if (!other_session_media || other_session_media->bundle_group != bundle_group) {
+			continue;
+		}
+
+		for (format_index = 0; format_index < sdp->media[media_index]->desc.fmt_count; ++format_index) {
+			if (pj_strtoul(&sdp->media[media_index]->desc.fmt[format_index]) == payload) {
+				return 1;
+			}
+		}
+	}
+
+	/* The current media section is not in the SDP yet, so inspect it separately. */
+	for (media_index = 0; media_index < media->desc.fmt_count; ++media_index) {
+		if (pj_strtoul(&media->desc.fmt[media_index]) == payload) {
+			return 1;
+		}
+	}
+
+	return 0;
+}
+
+/*! \brief Check whether a payload slot is either free or already mapped to the requested format. */
+static int payload_type_compatible(struct ast_rtp_codecs *codecs, int payload,
+	struct ast_format *format)
+{
+	struct ast_rtp_payload_type *type;
+	int compatible;
+
+	type = ast_rtp_codecs_get_payload(codecs, payload);
+	if (!type) {
+		return 1;
+	}
+
+	compatible = type->asterisk_format
+		&& ast_format_cmp(type->format, format) == AST_FORMAT_CMP_EQUAL;
+	ao2_ref(type, -1);
+
+	return compatible;
+}
+
+/*! \brief Ensure an RTP codecs structure can receive a format using a payload type. */
+static int ensure_payload_type_mapping(struct ast_rtp_codecs *codecs, int payload,
+	struct ast_format *format)
+{
+	struct ast_rtp_payload_type *type;
+	int matches;
+
+	type = ast_rtp_codecs_get_payload(codecs, payload);
+	if (type) {
+		matches = type->asterisk_format
+			&& ast_format_cmp(type->format, format) == AST_FORMAT_CMP_EQUAL;
+		ao2_ref(type, -1);
+		return matches ? 0 : -1;
+	}
+
+	return ast_rtp_codecs_payload_set_rx(codecs, payload, format) < 0 ? -1 : 0;
+}
+
+/*! \brief Assign a payload type that is unique across the generated BUNDLE group. */
+static int assign_unique_bundle_payload(struct ast_sip_session *session,
+	struct ast_sip_session_media *session_media,
+	struct ast_sip_session_media *session_media_transport,
+	const pjmedia_sdp_session *sdp, const pjmedia_sdp_media *media,
+	struct ast_format *format)
+{
+	struct ast_rtp_codecs *transport_codecs =
+		ast_rtp_instance_get_codecs(session_media_transport->rtp);
+	struct ast_rtp_codecs *stream_codecs =
+		ast_rtp_instance_get_codecs(session_media->rtp);
+	int preferred;
+	int candidate;
+	int offset;
+
+	preferred = ast_rtp_codecs_payload_code(stream_codecs, 1, format, 0);
+	if (preferred < 0) {
+		return -1;
+	}
+
+	/* Preserve the stream's normal payload when it is not used by another m= section. */
+	if (!bundle_payload_type_used(session, sdp, media, session_media->bundle_group, preferred)
+		&& payload_type_compatible(transport_codecs, preferred, format)
+		&& payload_type_compatible(stream_codecs, preferred, format)) {
+		candidate = preferred;
+		goto configure;
+	}
+
+	/* Remap duplicate static or dynamic payloads into the dynamic range. */
+	candidate = preferred >= AST_RTP_PT_FIRST_DYNAMIC
+		? preferred + 1 : AST_RTP_PT_FIRST_DYNAMIC;
+	for (offset = 0; offset < AST_RTP_MAX_PT - AST_RTP_PT_FIRST_DYNAMIC; ++offset) {
+		if (candidate >= AST_RTP_MAX_PT) {
+			candidate = AST_RTP_PT_FIRST_DYNAMIC;
+		}
+
+		if (!bundle_payload_type_used(session, sdp, media, session_media->bundle_group, candidate)
+			&& payload_type_compatible(transport_codecs, candidate, format)
+			&& payload_type_compatible(stream_codecs, candidate, format)) {
+			goto configure;
+		}
+
+		++candidate;
+	}
+
+	ast_log(LOG_WARNING, "No unique dynamic RTP payload type available for bundled stream %s format %s\n",
+		S_OR(session_media->mid, "<unknown>"), ast_format_get_name(format));
+	return -1;
+
+configure:
+	if (ensure_payload_type_mapping(transport_codecs, candidate, format)
+		|| ensure_payload_type_mapping(stream_codecs, candidate, format)) {
+		ast_log(LOG_WARNING, "Unable to configure RTP payload type %d for bundled stream %s format %s\n",
+			candidate, S_OR(session_media->mid, "<unknown>"), ast_format_get_name(format));
+		return -1;
+	}
+
+	ast_debug(2, "Assigned RTP payload type %d to bundled stream %s format %s\n",
+		candidate, S_OR(session_media->mid, "<unknown>"), ast_format_get_name(format));
+	return candidate;
+}
+
+/*! \brief Determine whether the SDP currently being generated is a local offer. */
+static int generating_local_offer(const struct ast_sip_session *session)
+{
+	return !session->inv_session->neg
+		|| pjmedia_sdp_neg_get_state(session->inv_session->neg) == PJMEDIA_SDP_NEG_STATE_DONE;
 }
 
 static int apply_cap_to_bundled(struct ast_sip_session_media *session_media,
@@ -480,7 +759,16 @@ static struct ast_format_cap *set_incoming_call_offer_cap(
 	 */
 	ast_rtp_codecs_payloads_xover(&codecs, &codecs, NULL);
 
-	ast_rtp_codecs_payloads_copy(&codecs,
+	/*
+	 * This only merges the newly offered payloads into the live RTP instance
+	 * rather than doing a destructive replace, so any format the channel is
+	 * still actively sending in (e.g. while a reINVITE is in flight) remains
+	 * usable right up until set_caps() commits the channel to the new
+	 * negotiated format. A destructive replace here, before the channel's
+	 * own read/write format has caught up, is what let a concurrent bridge
+	 * write briefly land on a payload mapping that no longer had its format.
+	 */
+	ast_rtp_codecs_payloads_merge(&codecs,
 		ast_rtp_instance_get_codecs(session_media->rtp), session_media->rtp);
 
 	ast_rtp_codecs_payloads_destroy(&codecs);
@@ -538,6 +826,11 @@ static int set_caps(struct ast_sip_session *session,
 			ast_codec_media_type2str(session_media->type),
 			ast_format_cap_get_names(caps, &usbuf),
 			ast_format_cap_get_names(peer, &thembuf));
+	} else {
+		struct ast_format *preferred_fmt = ast_format_cap_get_format(joint, 0);
+
+		ast_rtp_codecs_set_preferred_format(&codecs, preferred_fmt);
+		ao2_ref(preferred_fmt, -1);
 	}
 
 	if (is_offer) {
@@ -547,19 +840,23 @@ static int set_caps(struct ast_sip_session *session,
 		 */
 		ast_rtp_codecs_payloads_xover(&codecs, &codecs, NULL);
 	}
+
+	if (session->channel) {
+		ast_channel_lock(session->channel);
+	}
+
 	ast_rtp_codecs_payloads_copy(&codecs, ast_rtp_instance_get_codecs(session_media->rtp),
 		session_media->rtp);
 
 	apply_cap_to_bundled(session_media, session_media_transport, asterisk_stream, joint);
 
 	if (session->channel && ast_sip_session_is_pending_stream_default(session, asterisk_stream)) {
-		ast_channel_lock(session->channel);
 		ast_format_cap_remove_by_type(caps, AST_MEDIA_TYPE_UNKNOWN);
 		ast_format_cap_append_from_cap(caps, ast_channel_nativeformats(session->channel),
 			AST_MEDIA_TYPE_UNKNOWN);
 		ast_format_cap_remove_by_type(caps, media_type);
 
-		if (session->endpoint->preferred_codec_only){
+		if (session->endpoint->preferred_codec_only) {
 			struct ast_format *preferred_fmt = ast_format_cap_get_format(joint, 0);
 			ast_format_cap_append(caps, preferred_fmt, 0);
 			ao2_ref(preferred_fmt, -1);
@@ -607,7 +904,9 @@ static int set_caps(struct ast_sip_session *session,
 		if (ast_channel_is_bridged(session->channel)) {
 			ast_channel_set_unbridged_nolock(session->channel, 1);
 		}
+	}
 
+	if (session->channel) {
 		ast_channel_unlock(session->channel);
 	}
 
@@ -638,6 +937,42 @@ static pjmedia_sdp_attr* generate_rtpmap_attr(struct ast_sip_session *session, p
 
 	rtpmap.pt = media->desc.fmt[media->desc.fmt_count - 1];
 	rtpmap.clock_rate = ast_rtp_lookup_sample_rate2(asterisk_format, format, code);
+	pj_strdup2(pool, &rtpmap.enc_name, ast_rtp_lookup_mime_subtype2(asterisk_format, format, code, options));
+	if (!pj_stricmp2(&rtpmap.enc_name, "opus")) {
+		pj_cstr(&rtpmap.param, "2");
+	} else {
+		pj_cstr(&rtpmap.param, NULL);
+	}
+
+	pjmedia_sdp_rtpmap_to_attr(pool, &rtpmap, &attr);
+
+	return attr;
+}
+
+
+static pjmedia_sdp_attr* generate_rtpmap_attr2(struct ast_sip_session *session, pjmedia_sdp_media *media, pj_pool_t *pool,
+					      int rtp_code, int asterisk_format, struct ast_format *format, int code, int sample_rate)
+{
+#ifndef HAVE_PJSIP_ENDPOINT_COMPACT_FORM
+	extern pj_bool_t pjsip_use_compact_form;
+#else
+	pj_bool_t pjsip_use_compact_form = pjsip_cfg()->endpt.use_compact_form;
+#endif
+	pjmedia_sdp_rtpmap rtpmap;
+	pjmedia_sdp_attr *attr = NULL;
+	char tmp[64];
+	enum ast_rtp_options options = session->endpoint->media.g726_non_standard ?
+		AST_RTP_OPT_G726_NONSTANDARD : 0;
+
+	snprintf(tmp, sizeof(tmp), "%d", rtp_code);
+	pj_strdup2(pool, &media->desc.fmt[media->desc.fmt_count++], tmp);
+
+	if (rtp_code <= AST_RTP_PT_LAST_STATIC && pjsip_use_compact_form) {
+		return NULL;
+	}
+
+	rtpmap.pt = media->desc.fmt[media->desc.fmt_count - 1];
+	rtpmap.clock_rate = sample_rate;
 	pj_strdup2(pool, &rtpmap.enc_name, ast_rtp_lookup_mime_subtype2(asterisk_format, format, code, options));
 	if (!pj_stricmp2(&rtpmap.enc_name, "opus")) {
 		pj_cstr(&rtpmap.param, "2");
@@ -1516,6 +1851,10 @@ static int negotiate_incoming_sdp_stream(struct ast_sip_session *session,
 		}
 	}
 
+	if (!stream->conn && !sdp->conn) {
+		SCOPE_EXIT_RTN_VALUE(0, "No connection info\n");
+	}
+
 	ast_copy_pj_str(host, stream->conn ? &stream->conn->addr : &sdp->conn->addr, sizeof(host));
 
 	/* Ensure that the address provided is valid */
@@ -1749,6 +2088,13 @@ static int create_outgoing_sdp_stream(struct ast_sip_session *session, struct as
 	pj_sockaddr ip;
 	int direct_media_enabled = !ast_sockaddr_isnull(&session_media->direct_media_addr) &&
 		ast_format_cap_count(session->direct_media_cap);
+
+	/* Keep track of the sample rates for offered codecs so we can build matching
+	   RFC 2833/4733 payload offers. */
+	AST_VECTOR(, int) sample_rates;
+	/* In case we can't init the sample rates, still try to do the rest. */
+	int build_dtmf_sample_rates = 1;
+
 	SCOPE_ENTER(1, "%s Type: %s %s\n", ast_sip_session_get_name(session),
 		ast_codec_media_type2str(media_type), ast_str_tmp(128, ast_stream_to_str(stream, &STR_TMP)));
 
@@ -1900,6 +2246,12 @@ static int create_outgoing_sdp_stream(struct ast_sip_session *session, struct as
 		ast_format_cap_append_from_cap(caps, ast_stream_get_formats(stream), media_type);
 	}
 
+	/* Init the sample rates before we start adding them. Assume we will have at least one. */
+	if (AST_VECTOR_INIT(&sample_rates, 1)) {
+		ast_log(LOG_ERROR, "Unable to add dtmf formats to SDP!\n");
+		build_dtmf_sample_rates = 0;
+	}
+
 	for (index = 0; index < ast_format_cap_count(caps); ++index) {
 		struct ast_format *format = ast_format_cap_get_format(caps, index);
 
@@ -1922,13 +2274,24 @@ static int create_outgoing_sdp_stream(struct ast_sip_session *session, struct as
 		 * conflicts.
 		 */
 		if (session_media_transport != session_media) {
-			if ((rtp_code = ast_rtp_codecs_payload_code(ast_rtp_instance_get_codecs(session_media_transport->rtp), 1, format, 0)) == -1) {
+			if (generating_local_offer(session)) {
+				rtp_code = assign_unique_bundle_payload(session, session_media,
+					session_media_transport, sdp, media, format);
+			} else {
+				rtp_code = ast_rtp_codecs_payload_code(
+					ast_rtp_instance_get_codecs(session_media_transport->rtp), 1, format, 0);
+				if (rtp_code != -1) {
+					/* Our instance has to match the offered payload number. */
+					ast_rtp_codecs_payload_set_rx(
+						ast_rtp_instance_get_codecs(session_media->rtp), rtp_code, format);
+				}
+			}
+
+			if (rtp_code == -1) {
 				ast_log(LOG_WARNING,"Unable to get rtp codec payload code for %s\n", ast_format_get_name(format));
 				ao2_ref(format, -1);
 				continue;
 			}
-			/* Our instance has to match the payload number though */
-			ast_rtp_codecs_payload_set_rx(ast_rtp_instance_get_codecs(session_media->rtp), rtp_code, format);
 		} else {
 			if ((rtp_code = ast_rtp_codecs_payload_code(ast_rtp_instance_get_codecs(session_media->rtp), 1, format, 0)) == -1) {
 				ast_log(LOG_WARNING,"Unable to get rtp codec payload code for %s\n", ast_format_get_name(format));
@@ -1938,6 +2301,22 @@ static int create_outgoing_sdp_stream(struct ast_sip_session *session, struct as
 		}
 
 		if ((attr = generate_rtpmap_attr(session, media, pool, rtp_code, 1, format, 0))) {
+			int i, added = 0;
+			int newrate = ast_rtp_lookup_sample_rate2(1, format, 0);
+			if (build_dtmf_sample_rates) {
+				for (i = 0; i < AST_VECTOR_SIZE(&sample_rates); i++) {
+					/* Only add if we haven't already processed this sample rate. For instance
+						A-law and u-law 'share' one 8K DTMF payload type. */
+					if (newrate == AST_VECTOR_GET(&sample_rates, i)) {
+						added = 1;
+						break;
+					}
+				}
+
+				if (!added) {
+					AST_VECTOR_APPEND(&sample_rates, newrate);
+				}
+			}
 			media->attr[media->attr_count++] = attr;
 		}
 
@@ -1963,20 +2342,56 @@ static int create_outgoing_sdp_stream(struct ast_sip_session *session, struct as
 			if (!(noncodec & index)) {
 				continue;
 			}
-			rtp_code = ast_rtp_codecs_payload_code(
-				ast_rtp_instance_get_codecs(session_media->rtp), 0, NULL, index);
-			if (rtp_code == -1) {
-				continue;
-			}
 
-			if ((attr = generate_rtpmap_attr(session, media, pool, rtp_code, 0, NULL, index))) {
-				media->attr[media->attr_count++] = attr;
-			}
+			if (index != AST_RTP_DTMF) {
+				rtp_code = ast_rtp_codecs_payload_code(
+								ast_rtp_instance_get_codecs(session_media->rtp), 0, NULL, index);
+				if (rtp_code == -1) {
+					continue;
+				} else if ((attr = generate_rtpmap_attr(session, media, pool, rtp_code, 0, NULL, index))) {
+					media->attr[media->attr_count++] = attr;
+				}
+			} else if (build_dtmf_sample_rates) {
+				/*
+				 * Walk through the possible bitrates for the RFC 2833/4733 digits and generate the rtpmap
+				 * attributes.
+				 */
+				int i, found_default_offer = 0;
+				for (i = 0; i < AST_VECTOR_SIZE(&sample_rates); i++) {
+					rtp_code = ast_rtp_codecs_payload_code_sample_rate(
+									ast_rtp_instance_get_codecs(session_media->rtp), 0, NULL, index, AST_VECTOR_GET(&sample_rates, i));
 
-			if (index == AST_RTP_DTMF) {
-				snprintf(tmp, sizeof(tmp), "%d 0-16", rtp_code);
-				attr = pjmedia_sdp_attr_create(pool, "fmtp", pj_cstr(&stmp, tmp));
-				media->attr[media->attr_count++] = attr;
+					if (rtp_code == -1) {
+						continue;
+					}
+
+					if (AST_VECTOR_GET(&sample_rates, i) == DEFAULT_DTMF_SAMPLE_RATE_MS) {
+						/* we found and added a default offer, so no need to include a default one.*/
+						found_default_offer = 1;
+					}
+
+					if ((attr = generate_rtpmap_attr2(session, media, pool, rtp_code, 0, NULL, index, AST_VECTOR_GET(&sample_rates, i)))) {
+						media->attr[media->attr_count++] = attr;
+						snprintf(tmp, sizeof(tmp), "%d 0-16", (rtp_code));
+						attr = pjmedia_sdp_attr_create(pool, "fmtp", pj_cstr(&stmp, tmp));
+						media->attr[media->attr_count++] = attr;
+					}
+				}
+
+				/* If we weren't able to add any matching RFC 2833/4733, assume this endpoint is using a
+				 * mismatched 8K offer and try to add one as a fall-back/default.
+				 */
+				if (!found_default_offer) {
+					rtp_code = ast_rtp_codecs_payload_code_sample_rate(
+									ast_rtp_instance_get_codecs(session_media->rtp), 0, NULL, index, DEFAULT_DTMF_SAMPLE_RATE_MS);
+
+					if (rtp_code != -1 && (attr = generate_rtpmap_attr2(session, media, pool, rtp_code, 0, NULL, index, DEFAULT_DTMF_SAMPLE_RATE_MS))) {
+						media->attr[media->attr_count++] = attr;
+						snprintf(tmp, sizeof(tmp), "%d 0-16", (rtp_code));
+						attr = pjmedia_sdp_attr_create(pool, "fmtp", pj_cstr(&stmp, tmp));
+						media->attr[media->attr_count++] = attr;
+					}
+				}
 			}
 
 			if (media->desc.fmt_count == PJMEDIA_MAX_SDP_FMT) {
@@ -1985,6 +2400,8 @@ static int create_outgoing_sdp_stream(struct ast_sip_session *session, struct as
 		}
 	}
 
+	/* we are done with the sample rates */
+	AST_VECTOR_FREE(&sample_rates);
 
 	/* If no formats were actually added to the media stream don't add it to the SDP */
 	if (!media->desc.fmt_count) {
@@ -2101,6 +2518,7 @@ static int apply_negotiated_sdp_stream(struct ast_sip_session *session,
 	enum ast_media_type media_type = session_media->type;
 	char host[NI_MAXHOST];
 	int res;
+	int rtp_timeout = 0;
 	struct ast_sip_session_media *session_media_transport;
 	SCOPE_ENTER(1, "%s Stream: %s\n", ast_sip_session_get_name(session),
 		ast_str_tmp(128, ast_stream_to_str(asterisk_stream, &STR_TMP)));
@@ -2199,14 +2617,18 @@ static int apply_negotiated_sdp_stream(struct ast_sip_session *session,
 	if (session_media->remotely_held_changed) {
 		if (session_media->remotely_held) {
 			/* The remote side has put us on hold */
-			ast_queue_hold(session->channel, session->endpoint->mohsuggest);
-			ast_rtp_instance_stop(session_media->rtp);
-			ast_queue_frame(session->channel, &ast_null_frame);
+			if (!session->endpoint->suppress_moh_on_sendonly) {
+				ast_queue_hold(session->channel, session->endpoint->mohsuggest);
+				ast_rtp_instance_stop(session_media->rtp);
+				ast_queue_frame(session->channel, &ast_null_frame);
+			}
 			session_media->remotely_held_changed = 0;
 		} else {
 			/* The remote side has taken us off hold */
-			ast_queue_unhold(session->channel);
-			ast_queue_frame(session->channel, &ast_null_frame);
+			if (!session->endpoint->suppress_moh_on_sendonly) {
+				ast_queue_unhold(session->channel);
+				ast_queue_frame(session->channel, &ast_null_frame);
+			}
 			session_media->remotely_held_changed = 0;
 		}
 	} else if ((pjmedia_sdp_neg_was_answer_remote(session->inv_session->neg) == PJ_FALSE)
@@ -2230,14 +2652,10 @@ static int apply_negotiated_sdp_stream(struct ast_sip_session *session,
 			session_media, 1);
 	}
 
-	/* As the channel lock is not held during this process the scheduled item won't block if
-	 * it is hanging up the channel at the same point we are applying this negotiated SDP.
-	 */
-	AST_SCHED_DEL(sched, session_media->timeout_sched_id);
-
 	/* Due to the fact that we only ever have one scheduled timeout item for when we are both
 	 * off hold and on hold we don't need to store the two timeouts differently on the RTP
-	 * instance itself.
+	 * instance itself. The callback will automatically pick the lowest value across all
+	 * RTP instances on the session and use that to reschedule.
 	 */
 	ast_rtp_instance_set_timeout(session_media->rtp, 0);
 	if (session->endpoint->media.rtp.timeout && !session_media->remotely_held && !session_media->locally_held) {
@@ -2246,9 +2664,22 @@ static int apply_negotiated_sdp_stream(struct ast_sip_session *session,
 		ast_rtp_instance_set_timeout(session_media->rtp, session->endpoint->media.rtp.timeout_hold);
 	}
 
-	if (ast_rtp_instance_get_timeout(session_media->rtp)) {
-		session_media->timeout_sched_id = ast_sched_add_variable(sched,	500, rtp_check_timeout,
-			session_media, 1);
+	/* If we don't have a scheduled task for RTP timeout, go ahead and schedule one.
+	 * Use the smaller of the two timeout values between rtp.timeout and rtp.timeout_hold
+	 * for the initial scheduling, then let the callback handle reschedule timing.
+	 */
+	if (!session->rtp_timeout_sched_task) {
+		rtp_timeout = get_lowest_rtp_timeout(session);
+
+		if (rtp_timeout > 0) {
+			session->rtp_timeout_sched_task = ast_sip_schedule_task(session->serializer,
+				rtp_timeout * 1000, rtp_check_timeout, NULL,
+				session, AST_SIP_SCHED_TASK_VARIABLE | AST_SIP_SCHED_TASK_DATA_AO2);
+			if (!session->rtp_timeout_sched_task) {
+				ast_log(LOG_ERROR, "Failed to schedule RTP timeout for channel '%s'\n",
+					ast_channel_name(session->channel));
+			}
+		}
 	}
 
 	SCOPE_EXIT_RTN_VALUE(1, "Handled\n");
@@ -2288,7 +2719,6 @@ static void stream_stop(struct ast_sip_session_media *session_media)
 	}
 
 	AST_SCHED_DEL(sched, session_media->keepalive_sched_id);
-	AST_SCHED_DEL(sched, session_media->timeout_sched_id);
 	ast_rtp_instance_stop(session_media->rtp);
 }
 

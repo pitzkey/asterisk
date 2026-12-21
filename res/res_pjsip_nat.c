@@ -32,6 +32,7 @@
 #include "asterisk/res_pjsip_session.h"
 #include "asterisk/module.h"
 #include "asterisk/acl.h"
+#include "asterisk/strings.h"
 
 /*! URI parameter for original host/port */
 #define AST_SIP_X_AST_ORIG_HOST "x-ast-orig-host"
@@ -324,10 +325,20 @@ static pj_status_t process_nat(pjsip_tx_data *tdata)
 	struct ast_sockaddr addr = { { 0, } };
 	pjsip_sip_uri *uri = NULL;
 	RAII_VAR(struct ao2_container *, hooks, NULL, ao2_cleanup);
+	const char *transport_type_name = "unknown";
 
-	if (ast_sip_set_request_transport_details(&details, tdata, 0)) {
+	if (ast_sip_set_request_transport_details(&details, tdata, 1)) {
+		ast_debug(4, "Unable to process message for transport type '%s'\n", transport_type_name);
 		return PJ_SUCCESS;
 	}
+
+	if (details.transport) {
+		transport_type_name = details.transport->type_name;
+	} else if (details.factory) {
+		transport_type_name = details.factory->type_name;
+	}
+
+	ast_debug(4, "Processing outgoing message for transport type '%s'\n", transport_type_name);
 
 	uri = ast_sip_get_contact_sip_uri(tdata);
 	via = pjsip_msg_find_hdr(tdata->msg, PJSIP_H_VIA, NULL);
@@ -336,9 +347,18 @@ static pj_status_t process_nat(pjsip_tx_data *tdata)
 		return PJ_SUCCESS;
 	}
 
+	ast_debug(4, "Found transport state '%s' for type '%s'\n", transport_state->id,
+		transport_type_name);
+
 	if (!(transport = ast_sorcery_retrieve_by_id(ast_sip_get_sorcery(), "transport", transport_state->id))) {
+		ast_debug(4, "Unable to find transport for transport state '%s' type '%s'\n", transport_state->id,
+			transport_type_name);
 		return PJ_SUCCESS;
 	}
+
+	ast_debug(4, "Found transport '%s' for transport state '%s' type '%s'\n",
+		ast_sorcery_object_get_id(transport),
+		transport_state->id, transport_type_name);
 
 	if (transport_state->localnet) {
 		ast_sockaddr_parse(&addr, tdata->tp_info.dst_name, PARSE_PORT_FORBID);
@@ -346,26 +366,33 @@ static pj_status_t process_nat(pjsip_tx_data *tdata)
 
 		/* See if where we are sending this request is local or not, and if not that we can get a Contact URI to modify */
 		if (ast_sip_transport_is_local(transport_state, &addr)) {
-			ast_debug(5, "Request is being sent to local address, skipping NAT manipulation\n");
+			ast_debug(4, "Request is being sent to local address, skipping NAT manipulation\n");
 			return PJ_SUCCESS;
 		}
 	}
 
-	if (!ast_sockaddr_isnull(&transport_state->external_signaling_address)) {
+	if (!ast_sockaddr_isnull(&transport_state->external_signaling_address) ||
+		!ast_strlen_zero(transport->external_signaling_hostname)) {
 		pjsip_cseq_hdr *cseq = PJSIP_MSG_CSEQ_HDR(tdata->msg);
+		const char *signaling_host = !ast_strlen_zero(transport->external_signaling_hostname) ?
+			transport->external_signaling_hostname :
+			ast_sockaddr_stringify_host(&transport_state->external_signaling_address);
 
 		/* Update the Contact header with the external address. We only do this if
 		 * a CSeq is not present (which should not happen - but we are extra safe),
 		 * if a request is being sent, or if a response is sent that is not a response
 		 * to a REGISTER. We specifically don't do this for a response to a REGISTER
 		 * as the Contact headers would contain the registered Contacts, and not our
-		 * own Contact.
+		 * own Contact. Nor do we do it for a 302 response to an INVITE request.
 		 */
-		if (!cseq || tdata->msg->type == PJSIP_REQUEST_MSG ||
-			pjsip_method_cmp(&cseq->method, &pjsip_register_method)) {
+		if ((!cseq || tdata->msg->type == PJSIP_REQUEST_MSG ||
+			pjsip_method_cmp(&cseq->method, &pjsip_register_method)) &&
+			(tdata->msg->type != PJSIP_RESPONSE_MSG ||
+			pjsip_method_cmp(&cseq->method, &pjsip_invite_method) ||
+			tdata->msg->line.status.code != PJSIP_SC_MOVED_TEMPORARILY )) {
 			/* We can only rewrite the URI when one is present */
 			if (uri || (uri = ast_sip_get_contact_sip_uri(tdata))) {
-				pj_strdup2(tdata->pool, &uri->host, ast_sockaddr_stringify_host(&transport_state->external_signaling_address));
+				pj_strdup2(tdata->pool, &uri->host, signaling_host);
 				if (transport->external_signaling_port) {
 					uri->port = transport->external_signaling_port;
 					ast_debug(4, "Re-wrote Contact URI port to %d\n", uri->port);
@@ -375,7 +402,7 @@ static pj_status_t process_nat(pjsip_tx_data *tdata)
 
 		/* Update the via header if relevant */
 		if ((tdata->msg->type == PJSIP_REQUEST_MSG) && (via || (via = pjsip_msg_find_hdr(tdata->msg, PJSIP_H_VIA, NULL)))) {
-			pj_strdup2(tdata->pool, &via->sent_by.host, ast_sockaddr_stringify_host(&transport_state->external_signaling_address));
+			pj_strdup2(tdata->pool, &via->sent_by.host, signaling_host);
 			if (transport->external_signaling_port) {
 				via->sent_by.port = transport->external_signaling_port;
 			}

@@ -33,7 +33,7 @@
 #include "asterisk/statsd.h"
 #include "include/res_pjsip_private.h"
 #include "asterisk/taskprocessor.h"
-#include "asterisk/threadpool.h"
+#include "asterisk/taskpool.h"
 
 /*
  * This implementation for OPTIONS support is based around the idea
@@ -125,9 +125,6 @@
 /*! \brief Maximum wait time to join the below shutdown group */
 #define MAX_UNLOAD_TIMEOUT_TIME		10	/* Seconds */
 
-/*! \brief Shutdown group for options serializers */
-static struct ast_serializer_shutdown_group *shutdown_group;
-
 /*!
  * \brief Structure which contains status information for an AOR feeding an endpoint state compositor
  */
@@ -180,6 +177,8 @@ struct sip_options_aor {
 	unsigned int available;
 	/*! \brief Frequency to send OPTIONS requests to AOR contacts. 0 is disabled. */
 	unsigned int qualify_frequency;
+	/*! \brief If true only authenticate if OPTIONS response is 2XX */
+	int qualify_2xx_only;
 	/*! If true authenticate the qualify challenge response if needed */
 	int authenticate_qualify;
 	/*! \brief Qualify timeout. 0 is diabled. */
@@ -550,7 +549,171 @@ struct sip_options_contact_callback_data {
 	struct timeval rtt_start;
 	/*! \brief The new status of the contact */
 	enum ast_sip_contact_status_type status;
+	/*! \brief Whether the OPTIONS request(s) have been completed */
+	unsigned int completed;
+	/*! \brief Number of resolved targets waiting for a response */
+	unsigned int pending;
+	/*! \brief Transaction data for the resolve request */
+	pjsip_tx_data *resolve_tdata;
+	/*! \brief Endpoint used to create and send each target request */
+	struct ast_sip_endpoint *endpoint;
+	/*! \brief Transactions for all target OPTIONS requests in this batch */
+	AST_VECTOR(, pjsip_transaction *) target_transactions;
 };
+
+struct sip_options_qualify_resolve_task_data {
+	struct sip_options_contact_callback_data *batch;
+	pj_status_t status;
+	unsigned int count;
+	pjsip_server_addresses addresses;
+	char *names[PJSIP_MAX_RESOLVED_ADDRESSES];
+};
+
+static void sip_options_queue_target_result(
+	struct sip_options_contact_callback_data *batch,
+	enum ast_sip_contact_status_type status);
+static void qualify_contact_cb(void *token, pjsip_event *e);
+
+static void sip_options_qualify_resolve_task_dtor(void *obj)
+{
+	struct sip_options_qualify_resolve_task_data *task_data = obj;
+	unsigned int idx;
+
+	for (idx = 0; idx < task_data->count; ++idx) {
+		ast_free(task_data->names[idx]);
+	}
+
+	ao2_ref(task_data->batch, -1);
+}
+
+/*! \brief Process a DNS resolution result on the AOR serializer */
+static int sip_options_qualify_resolve_task(void *obj)
+{
+	struct sip_options_qualify_resolve_task_data *task_data = obj;
+	struct sip_options_contact_callback_data *batch = task_data->batch;
+	unsigned int idx;
+
+	if (task_data->status != PJ_SUCCESS || !task_data->count) {
+		/* This failure is a de facto single pending result. */
+		batch->pending = 1;
+		sip_options_queue_target_result(batch, UNAVAILABLE);
+		ao2_ref(task_data, -1);
+		return 0;
+	}
+
+	/* Each resolved address must contribute exactly one batch result. */
+	batch->pending = task_data->count;
+
+	for (idx = 0; idx < task_data->count; ++idx) {
+		pjsip_tx_data *tdata;
+		pjsip_host_info target_dest;
+		pjsip_via_hdr *via;
+		pjsip_transaction *tsx = NULL;
+
+		if (ast_sip_create_request("OPTIONS", NULL, batch->endpoint, NULL,
+			batch->contact, &tdata)) {
+			sip_options_queue_target_result(batch, UNAVAILABLE);
+			continue;
+		}
+
+		if (!ast_strlen_zero(batch->contact->outbound_proxy) &&
+			ast_sip_set_outbound_proxy(tdata, batch->contact->outbound_proxy)) {
+			pjsip_tx_data_dec_ref(tdata);
+			sip_options_queue_target_result(batch, UNAVAILABLE);
+			continue;
+		}
+
+		if (pjsip_get_request_dest(tdata, &target_dest) != PJ_SUCCESS) {
+			pjsip_tx_data_dec_ref(tdata);
+			sip_options_queue_target_result(batch, UNAVAILABLE);
+			continue;
+		}
+
+		/*
+		 * Build a new request per resolved target so each send gets its own
+		 * transaction and Via branch. Setting exactly one pre-resolved
+		 * destination here avoids PJSIP re-resolving and choosing only the
+		 * first DNS result.
+		 */
+		tdata->dest_info.addr.count = 1;
+		tdata->dest_info.cur_addr = 0;
+		tdata->dest_info.addr.entry[0].type = task_data->addresses.entry[idx].type;
+		tdata->dest_info.addr.entry[0].priority = task_data->addresses.entry[idx].priority;
+		tdata->dest_info.addr.entry[0].weight = task_data->addresses.entry[idx].weight;
+		tdata->dest_info.addr.entry[0].addr_len = task_data->addresses.entry[idx].addr_len;
+		pj_sockaddr_cp(&tdata->dest_info.addr.entry[0].addr,
+			&task_data->addresses.entry[idx].addr);
+		pj_strdup(tdata->pool, &tdata->dest_info.addr.entry[0].name,
+			&task_data->addresses.entry[idx].name);
+
+		/*
+		 * PJPROJECT only sets dest_info.name when it does the resolution itself.
+		 * Set it here since TLS/WSS uses it for connection reuse and SNI/certificate
+		 * verification.
+		 */
+		pj_strdup(tdata->pool, &tdata->dest_info.name, &target_dest.addr.host);
+
+		via = pjsip_msg_find_hdr(tdata->msg, PJSIP_H_VIA, NULL);
+		if (via) {
+			via->branch_param.slen = 0;
+		}
+
+		/* ast_sip_send_out_of_dialog_request_with_tsx consumes the tdata reference. */
+		if (ast_sip_send_out_of_dialog_request_with_tsx(tdata, batch->endpoint,
+			(int)(batch->aor_options->qualify_timeout * 1000),
+			ao2_bump(batch), qualify_contact_cb, &tsx)) {
+			ao2_ref(batch, -1);
+			sip_options_queue_target_result(batch, UNAVAILABLE);
+		} else if (tsx) {
+			/*
+			 * It is possible that we will not get back a transaction under two circumstances:
+			 * 1. The send failed.
+			 * 2. The build of PJPROJECT used does not contain pjsip_endpt_send_request2() so
+			 * there is no way to get an in-flight transaction reference for the OPTIONS.
+			 *
+			 * With no transaction references, we can not cancel in-flight OPTIONS requests when
+			 * an endpoint responds with a 2xx response to one of the requests. This is not ideal
+			 * and will result in unnecessary OPTIONS retransmissions being sent.
+			 *
+			 * The Append should never fail as we init the vector to PJSIP_MAX_RESOLVED_ADDRESSES
+			 * and also limit the count of resolved addresses in sip_options_qualify_resolve_cb.
+			 */
+			AST_VECTOR_APPEND(&batch->target_transactions, tsx);
+		}
+	}
+
+	ao2_ref(task_data, -1);
+	return 0;
+}
+
+static void sip_options_transaction_free(pjsip_transaction *tsx)
+{
+	if (tsx) {
+		pj_grp_lock_dec_ref(tsx->grp_lock);
+	}
+}
+
+/*! \brief Result of qualifying an individual address belonging to a contact resolved
+	from an A, AAAA or SRV record. */
+struct sip_options_target_result {
+	struct sip_options_contact_callback_data *batch;
+	enum ast_sip_contact_status_type status;
+};
+
+/*! \brief Terminate all in-flight target transactions for a batch */
+static void sip_options_cancel_target_transactions(
+	struct sip_options_contact_callback_data *batch)
+{
+	unsigned int idx;
+
+	for (idx = 0; idx < AST_VECTOR_SIZE(&batch->target_transactions); ++idx) {
+		pjsip_transaction *tsx = AST_VECTOR_GET(&batch->target_transactions, idx);
+
+		if (tsx) {
+			pjsip_tsx_terminate_async(tsx, PJSIP_SC_REQUEST_TERMINATED);
+		}
+	}
+}
 
 /*!
  * \brief Return the current state of an endpoint state compositor
@@ -784,7 +947,89 @@ static int sip_options_contact_status_notify_task(void *obj)
 	return 0;
 }
 
-/*! \brief Callback for when we get a result from a SIP OPTIONS request (a response or a timeout) */
+/*! \brief Destructor for a resolved target's qualification result */
+static void sip_options_target_result_dtor(void *obj)
+{
+	struct sip_options_target_result *result = obj;
+	ao2_cleanup(result->batch);
+}
+
+/*!
+ * \brief Combine the result of one resolved target with the other targets
+ * \note Run by aor_options->serializer
+ */
+static int sip_options_target_result_task(void *obj)
+{
+	struct sip_options_target_result *result = obj;
+	struct sip_options_contact_callback_data *batch = result->batch;
+
+	if (!batch->completed) {
+		/* If the result is available then we can mark the batch as completed
+			and notify the AOR */
+		ast_assert(batch->pending);
+		--batch->pending;
+
+		if (result->status == AVAILABLE) {
+			/* At least one resolved target was available. */
+			batch->completed = 1;
+			batch->status = AVAILABLE;
+			sip_options_cancel_target_transactions(batch);
+			/* The notify task inherits this reference. */
+			sip_options_contact_status_notify_task(ao2_bump(batch));
+		} else if (!batch->pending) {
+			/* Every resolved target failed. */
+			batch->completed = 1;
+			batch->status = UNAVAILABLE;
+			sip_options_contact_status_notify_task(ao2_bump(batch));
+		}
+	}
+
+	ao2_ref(result, -1);
+	return 0;
+}
+
+/*! \brief Queue a resolved target's qualification result to be combined with the other targets */
+static void sip_options_queue_target_result(
+	struct sip_options_contact_callback_data *batch,
+	enum ast_sip_contact_status_type status)
+{
+	struct sip_options_target_result *result;
+
+	result = ao2_alloc_options(sizeof(*result), sip_options_target_result_dtor,
+		AO2_ALLOC_OPT_LOCK_NOLOCK);
+	if (!result) {
+		ast_log(LOG_WARNING, "Unable to allocate qualify target result for '%s'\n",
+			ast_sorcery_object_get_id(batch->contact));
+		return;
+	}
+
+	result->batch = ao2_bump(batch);
+	result->status = status;
+	/*
+	 * Callbacks may arrive on non-serializer threads, so they queue one result per
+	 * target onto the AOR serializer, the single owner of the batch's processing.
+	 *
+	 * Sends and callbacks can execute synchronously while we are already
+	 * running on that serializer thread. Re-queueing to the same serializer in
+	 * that case would defer updates and can break processing.
+	 *
+	 * Process inline when already on the same taskpool serializer to preserve
+	 * immediate, in-order state transitions.
+	 */
+	if (batch->aor_options->serializer == ast_taskpool_serializer_get_current()) {
+		sip_options_target_result_task(result);
+		return;
+	}
+
+	if (ast_sip_push_task(batch->aor_options->serializer,
+		sip_options_target_result_task, result)) {
+		ast_log(LOG_WARNING, "Unable to queue qualify target result for '%s'\n",
+			ast_sorcery_object_get_id(batch->contact));
+		ao2_ref(result, -1);
+	}
+}
+
+/*! \brief Callback for an OPTIONS response, timeout, or transport error */
 static void qualify_contact_cb(void *token, pjsip_event *e)
 {
 	struct sip_options_contact_callback_data *contact_callback_data = token;
@@ -799,22 +1044,28 @@ static void qualify_contact_cb(void *token, pjsip_event *e)
 		status = UNAVAILABLE;
 		break;
 	case PJSIP_EVENT_RX_MSG:
-		status = AVAILABLE;
+		if (contact_callback_data->aor_options->qualify_2xx_only &&
+			(e->body.tsx_state.tsx->status_code < 200 || e->body.tsx_state.tsx->status_code >= 300)) {
+			status = UNAVAILABLE;
+		} else {
+			status = AVAILABLE;
+		}
 		break;
-	}
-
-	/* Update the callback data with the new status, this will get handled in the AOR serializer */
-	contact_callback_data->status = status;
-
-	if (ast_sip_push_task(contact_callback_data->aor_options->serializer,
-		sip_options_contact_status_notify_task, contact_callback_data)) {
-		ast_log(LOG_WARNING, "Unable to queue contact status update for '%s' on AOR '%s', state will be incorrect\n",
-			ast_sorcery_object_get_id(contact_callback_data->contact),
-			contact_callback_data->aor_options->name);
+	case PJSIP_EVENT_USER:
+		/*
+		 * When one resolved target responds, we know the endpoint is available and we cancel the other
+		 * outstanding transactions.  The cancelled transactions will trigger this user event, which we
+		 * can ignore as we already have a result for the contact.
+		 */
+		ast_debug(3, "Received user event for contact '%s', ignoring\n",
+			ast_sorcery_object_get_id(contact_callback_data->contact));
+		/* Decrement reference count for the contact callback data and return as we have no result */
 		ao2_ref(contact_callback_data, -1);
+		return;
 	}
 
-	/* The task inherited our reference so we don't unreference here */
+	sip_options_queue_target_result(contact_callback_data, status);
+	ao2_ref(contact_callback_data, -1);
 }
 
 /*! \brief Destructor for contact callback data */
@@ -824,11 +1075,24 @@ static void sip_options_contact_callback_data_dtor(void *obj)
 
 	ao2_cleanup(contact_callback_data->contact);
 	ao2_cleanup(contact_callback_data->aor_options);
+	ao2_cleanup(contact_callback_data->endpoint);
+	/*
+	 * sip_options_qualify_resolve_cb should handle cleaning the resolve_tdata, but
+	 * keep this fallback just in case.
+	 */
+	if (contact_callback_data->resolve_tdata) {
+		pjsip_tx_data_dec_ref(contact_callback_data->resolve_tdata);
+		contact_callback_data->resolve_tdata = NULL;
+	}
+	AST_VECTOR_RESET(&contact_callback_data->target_transactions,
+		sip_options_transaction_free);
+	AST_VECTOR_FREE(&contact_callback_data->target_transactions);
 }
 
 /*! \brief Contact callback data allocator */
 static struct sip_options_contact_callback_data *sip_options_contact_callback_data_alloc(
-	struct ast_sip_contact *contact, struct sip_options_aor *aor_options)
+	struct ast_sip_contact *contact, struct sip_options_aor *aor_options,
+	struct ast_sip_endpoint *endpoint, pjsip_tx_data *resolve_tdata)
 {
 	struct sip_options_contact_callback_data *contact_callback_data;
 
@@ -838,11 +1102,149 @@ static struct sip_options_contact_callback_data *sip_options_contact_callback_da
 		return NULL;
 	}
 
+	if (AST_VECTOR_INIT(&contact_callback_data->target_transactions, PJSIP_MAX_RESOLVED_ADDRESSES)) {
+		ao2_ref(contact_callback_data, -1);
+		return NULL;
+	}
+
 	contact_callback_data->contact = ao2_bump(contact);
 	contact_callback_data->aor_options = ao2_bump(aor_options);
+	contact_callback_data->endpoint = ao2_bump(endpoint);
+	contact_callback_data->resolve_tdata = resolve_tdata;
 	contact_callback_data->rtt_start = ast_tvnow();
 
 	return contact_callback_data;
+}
+
+/*!
+ * \brief Apply a request's transport selector to its DNS destination
+ *
+ * pjsip_get_request_dest builds the destination from the Request-URI and
+ * may miss an outbound transport/listener.
+ * Before manual DNS resolution, apply the selected transport to the
+ * destination and check for mismatches so we use the correct transport
+ * for the request.
+ */
+static pj_status_t sip_options_apply_transport_to_destination(
+	const pjsip_tx_data *tdata, pjsip_host_info *destination)
+{
+	pjsip_transport_type_e transport_type = PJSIP_TRANSPORT_UNSPECIFIED;
+
+	if ((tdata->tp_sel.type != PJSIP_TPSELECTOR_TRANSPORT
+		&& tdata->tp_sel.type != PJSIP_TPSELECTOR_LISTENER)
+		|| !tdata->tp_sel.u.ptr) {
+		return PJ_SUCCESS;
+	}
+
+	if (tdata->tp_sel.type == PJSIP_TPSELECTOR_TRANSPORT) {
+		transport_type = tdata->tp_sel.u.transport->key.type;
+	} else {
+		transport_type = tdata->tp_sel.u.listener->type;
+	}
+
+	if (destination->type != PJSIP_TRANSPORT_UNSPECIFIED
+		&& ((destination->type | PJSIP_TRANSPORT_IPV6)
+			!= (transport_type | PJSIP_TRANSPORT_IPV6))) {
+		return PJSIP_ETPNOTSUITABLE;
+	}
+
+	destination->type = transport_type;
+	return PJ_SUCCESS;
+}
+
+/*! \brief DNS callback used to fan out a qualify to every resolved target */
+static void sip_options_qualify_resolve_cb(pj_status_t status, void *token,
+	const pjsip_server_addresses *addresses)
+{
+	struct sip_options_contact_callback_data *batch = token;
+	struct sip_options_qualify_resolve_task_data *task_data;
+	unsigned int idx;
+
+	task_data = ao2_alloc_options(sizeof(*task_data),
+		sip_options_qualify_resolve_task_dtor, AO2_ALLOC_OPT_LOCK_NOLOCK);
+	if (!task_data) {
+		/*
+		 * Resolver callbacks are not guaranteed to run on the AOR serializer,
+		 * so on allocation failure we must log and drop to avoid potential state
+		 * issues.
+		 */
+		ast_log(LOG_WARNING,
+			"Unable to allocate qualify resolve task for '%s'\n",
+			ast_sorcery_object_get_id(batch->contact));
+		ao2_ref(batch, -1);
+		return;
+	}
+
+	memset(task_data, 0, sizeof(*task_data));
+	task_data->batch = ao2_bump(batch);
+	task_data->status = status;
+
+	if (status != PJ_SUCCESS || !addresses || !addresses->count) {
+		if (batch->resolve_tdata) {
+			pjsip_tx_data_dec_ref(batch->resolve_tdata);
+			batch->resolve_tdata = NULL;
+		}
+
+		if (ast_sip_push_task(batch->aor_options->serializer,
+			sip_options_qualify_resolve_task, task_data)) {
+			ast_log(LOG_WARNING,
+				"Unable to queue qualify resolve task for '%s'\n",
+				ast_sorcery_object_get_id(batch->contact));
+			ao2_ref(task_data, -1);
+		}
+		ao2_ref(batch, -1);
+		return;
+	}
+
+	/* Each resolved address must contribute exactly one batch result. */
+	task_data->count = addresses->count;
+	if (task_data->count > PJSIP_MAX_RESOLVED_ADDRESSES) {
+		task_data->count = PJSIP_MAX_RESOLVED_ADDRESSES;
+	}
+
+	for (idx = 0; idx < task_data->count; ++idx) {
+		char *name_copy;
+
+		name_copy = ast_malloc(addresses->entry[idx].name.slen + 1);
+		if (!name_copy) {
+			task_data->status = PJ_ENOMEM;
+			task_data->count = idx;
+			break;
+		}
+
+		ast_copy_pj_str(name_copy, &addresses->entry[idx].name,
+			addresses->entry[idx].name.slen + 1);
+		task_data->names[idx] = name_copy;
+		task_data->addresses.entry[idx] = addresses->entry[idx];
+		task_data->addresses.entry[idx].name.ptr = name_copy;
+		task_data->addresses.entry[idx].name.slen = addresses->entry[idx].name.slen;
+	}
+
+	if (task_data->status == PJ_SUCCESS) {
+		task_data->addresses.count = task_data->count;
+	}
+
+	if (batch->resolve_tdata) {
+		pjsip_tx_data_dec_ref(batch->resolve_tdata);
+		batch->resolve_tdata = NULL;
+	}
+
+	/*
+	 * Push the qualify resolve task to the AOR serializer to avoid potential race
+	 * conditions between the resolve callback and the qualify contact task.
+	 */
+	if (ast_sip_push_task(batch->aor_options->serializer,
+		sip_options_qualify_resolve_task, task_data)) {
+		ast_log(LOG_WARNING,
+			"Unable to queue qualify resolve task for '%s'\n",
+			ast_sorcery_object_get_id(batch->contact));
+		ao2_ref(task_data, -1);
+	} else {
+		ao2_ref(batch, -1);
+		return;
+	}
+
+	ao2_ref(batch, -1);
 }
 
 /*! \brief Send a SIP OPTIONS request for a contact */
@@ -852,6 +1254,7 @@ static int sip_options_qualify_contact(void *obj, void *arg, int flags)
 	struct sip_options_aor *aor_options = arg;
 	RAII_VAR(struct ast_sip_endpoint *, endpoint, NULL, ao2_cleanup);
 	pjsip_tx_data *tdata;
+	pjsip_host_info destination;
 	struct ast_sip_contact_status *contact_status;
 	struct sip_options_contact_callback_data *contact_callback_data;
 
@@ -875,7 +1278,13 @@ static int sip_options_qualify_contact(void *obj, void *arg, int flags)
 		return 0;
 	}
 
-	if (ast_sip_create_request("OPTIONS", NULL, endpoint, NULL, contact, &tdata)) {
+	/*
+	 * Create a request solely for DNS resolution. Its pool keeps the resolver strings alive,
+	 * and passing a URI with no contact avoids leaving a contact reference behind in case
+	 * resolution fails before it can send.
+	 */
+	if (ast_sip_create_request("OPTIONS", NULL, endpoint, contact->uri, NULL,
+		&tdata)) {
 		ast_log(LOG_ERROR, "Unable to create request to qualify contact %s on AOR %s\n",
 			contact->uri, aor_options->name);
 		return 0;
@@ -899,7 +1308,8 @@ static int sip_options_qualify_contact(void *obj, void *arg, int flags)
 	}
 	ao2_ref(contact_status, -1);
 
-	contact_callback_data = sip_options_contact_callback_data_alloc(contact, aor_options);
+	contact_callback_data = sip_options_contact_callback_data_alloc(contact,
+		aor_options, endpoint, tdata);
 	if (!contact_callback_data) {
 		ast_log(LOG_ERROR, "Unable to create object to contain callback data for contact %s on AOR %s\n",
 			contact->uri, aor_options->name);
@@ -907,13 +1317,24 @@ static int sip_options_qualify_contact(void *obj, void *arg, int flags)
 		return 0;
 	}
 
-	if (ast_sip_send_out_of_dialog_request(tdata, endpoint,
-		(int)(aor_options->qualify_timeout * 1000), contact_callback_data,
-		qualify_contact_cb)) {
-		ast_log(LOG_ERROR, "Unable to send request to qualify contact %s on AOR %s\n",
+
+	/*
+	 * Resolve the contact destination explicitly via DNS, then create and send
+	 * an independent OPTIONS for each returned transport/address/port tuple.
+	 * Keep the resolver-only tdata alive because its pool owns strings used
+	 * by the asynchronous resolver.
+	 */
+	if (pjsip_get_request_dest(tdata, &destination) != PJ_SUCCESS
+		|| sip_options_apply_transport_to_destination(tdata, &destination)
+			!= PJ_SUCCESS) {
+		ast_log(LOG_ERROR, "Unable to resolve destination to qualify contact %s on AOR %s\n",
 			contact->uri, aor_options->name);
 		ao2_ref(contact_callback_data, -1);
+		return 0;
 	}
+
+	pjsip_endpt_resolve(ast_sip_get_pjsip_endpoint(), tdata->pool, &destination,
+		contact_callback_data, sip_options_qualify_resolve_cb);
 
 	return 0;
 }
@@ -965,7 +1386,6 @@ static void sip_options_aor_dtor(void *obj)
 static struct sip_options_aor *sip_options_aor_alloc(struct ast_sip_aor *aor)
 {
 	struct sip_options_aor *aor_options;
-	char tps_name[AST_TASKPROCESSOR_MAX_NAME + 1];
 
 	aor_options = ao2_alloc_options(sizeof(*aor_options) + strlen(ast_sorcery_object_get_id(aor)) + 1,
 		sip_options_aor_dtor, AO2_ALLOC_OPT_LOCK_NOLOCK);
@@ -975,10 +1395,7 @@ static struct sip_options_aor *sip_options_aor_alloc(struct ast_sip_aor *aor)
 
 	strcpy(aor_options->name, ast_sorcery_object_get_id(aor)); /* SAFE */
 
-	ast_taskprocessor_build_name(tps_name, sizeof(tps_name), "pjsip/options/%s",
-		ast_sorcery_object_get_id(aor));
-	aor_options->serializer = ast_sip_create_serializer_group(tps_name,
-		shutdown_group);
+	aor_options->serializer = ast_sip_get_distributor_serializer_hash(ast_str_hash(aor_options->name));
 	if (!aor_options->serializer) {
 		ao2_ref(aor_options, -1);
 		return NULL;
@@ -1341,6 +1758,7 @@ static void sip_options_apply_aor_configuration(struct sip_options_aor *aor_opti
 	}
 
 	aor_options->authenticate_qualify = aor->authenticate_qualify;
+	aor_options->qualify_2xx_only = aor->qualify_2xx_only;
 	aor_options->qualify_timeout = aor->qualify_timeout;
 
 	/*
@@ -2082,6 +2500,7 @@ static int has_qualify_changed (const struct ast_sip_contact *contact, const str
 		}
 	} else if (contact->qualify_frequency != aor_options->qualify_frequency
 		|| contact->authenticate_qualify != aor_options->authenticate_qualify
+		|| contact->qualify_2xx_only != aor_options->qualify_2xx_only
 		|| ((int)(contact->qualify_timeout * 1000)) != ((int)(aor_options->qualify_timeout * 1000))) {
 		return 1;
 	}
@@ -2399,12 +2818,51 @@ static char *cli_qualify(struct ast_cli_entry *e, int cmd, struct ast_cli_args *
 	return CLI_SUCCESS;
 }
 
+/* Retrieve registered and permanent contacts for the AMI contact list. */
 static struct ao2_container *get_all_contacts(void)
 {
+	struct ast_variable *fields;
 	struct ao2_container *contacts;
+	struct ao2_container *aors;
+	struct ao2_iterator aor_iter;
+	struct ast_sip_aor *aor;
 
 	contacts = ast_sorcery_retrieve_by_fields(ast_sip_get_sorcery(), "contact",
 			AST_RETRIEVE_FLAG_MULTIPLE | AST_RETRIEVE_FLAG_ALL, NULL);
+	if (!contacts) {
+		return NULL;
+	}
+
+	fields = ast_variable_new("contact !=", "", "");
+	if (!fields) {
+		ao2_ref(contacts, -1);
+		return NULL;
+	}
+
+	aors = ast_sorcery_retrieve_by_fields(ast_sip_get_sorcery(), "aor",
+			AST_RETRIEVE_FLAG_MULTIPLE, fields);
+	ast_variables_destroy(fields);
+	if (!aors) {
+		ao2_ref(contacts, -1);
+		return NULL;
+	}
+
+	aor_iter = ao2_iterator_init(aors, 0);
+	while ((aor = ao2_iterator_next(&aor_iter))) {
+		if (aor->permanent_contacts) {
+			/* The destination is temporary, so emptying it on error is fine. */
+			if (ao2_container_dup(contacts, aor->permanent_contacts, 0) == -1) {
+				ao2_ref(aor, -1);
+				ao2_ref(contacts, -1);
+				contacts = NULL;
+				goto done;
+			}
+		}
+		ao2_ref(aor, -1);
+	}
+done:
+	ao2_iterator_destroy(&aor_iter);
+	ao2_ref(aors, -1);
 
 	return contacts;
 }
@@ -2530,6 +2988,7 @@ static char *cli_show_qualify_endpoint(struct ast_cli_entry *e, int cmd, struct 
 		ast_cli(a->fd, " * AOR '%s' on endpoint '%s'\n", aor_name, endpoint_name);
 		ast_cli(a->fd, "  Qualify frequency    : %d sec\n", aor_options->qualify_frequency);
 		ast_cli(a->fd, "  Qualify timeout      : %d ms\n", (int)(aor_options->qualify_timeout / 1000));
+		ast_cli(a->fd, "  Qualify 2xx only     : %s\n", aor_options->qualify_2xx_only ? "yes" : "no");
 		ast_cli(a->fd, "  Authenticate qualify : %s\n", aor_options->authenticate_qualify?"yes":"no");
 		ast_cli(a->fd, "\n");
 		ao2_ref(aor_options, -1);
@@ -2569,6 +3028,7 @@ static char *cli_show_qualify_aor(struct ast_cli_entry *e, int cmd, struct ast_c
 	ast_cli(a->fd, " * AOR '%s'\n", aor_name);
 	ast_cli(a->fd, "  Qualify frequency    : %d sec\n", aor_options->qualify_frequency);
 	ast_cli(a->fd, "  Qualify timeout      : %d ms\n", (int)(aor_options->qualify_timeout / 1000));
+	ast_cli(a->fd, "  Qualify 2xx only     : %s\n", aor_options->qualify_2xx_only ? "yes" : "no");
 	ast_cli(a->fd, "  Authenticate qualify : %s\n", aor_options->authenticate_qualify?"yes":"no");
 	ao2_ref(aor_options, -1);
 
@@ -2764,6 +3224,7 @@ int ast_sip_format_contact_ami(void *obj, void *arg, int flags)
 	ast_str_append(&buf, 0, "Path: %s\r\n", contact->path);
 	ast_str_append(&buf, 0, "QualifyFrequency: %u\r\n", contact->qualify_frequency);
 	ast_str_append(&buf, 0, "QualifyTimeout: %.3f\r\n", contact->qualify_timeout);
+	ast_str_append(&buf, 0, "Qualify2xxOnly: %d\r\n", contact->qualify_2xx_only);
 
 	astman_append(ami->s, "%s\r\n", ast_str_buffer(buf));
 	ami->count++;
@@ -2838,7 +3299,6 @@ static int sip_options_cleanup_task(void *obj)
 
 void ast_res_pjsip_cleanup_options_handling(void)
 {
-	int remaining;
 	struct ast_taskprocessor *mgmt_serializer;
 
 	ast_cli_unregister_multiple(cli_options, ARRAY_LEN(cli_options));
@@ -2857,18 +3317,6 @@ void ast_res_pjsip_cleanup_options_handling(void)
 	management_serializer = NULL;
 	if (mgmt_serializer) {
 		ast_sip_push_task_wait_serializer(mgmt_serializer, sip_options_cleanup_task, NULL);
-	}
-
-	remaining = ast_serializer_shutdown_group_join(shutdown_group,
-		MAX_UNLOAD_TIMEOUT_TIME);
-	if (remaining) {
-		ast_log(LOG_WARNING, "Cleanup incomplete. Could not stop %d AORs.\n",
-			remaining);
-	}
-	ao2_cleanup(shutdown_group);
-	shutdown_group = NULL;
-
-	if (mgmt_serializer) {
 		ast_taskprocessor_unreference(mgmt_serializer);
 	}
 
@@ -2889,11 +3337,6 @@ void ast_res_pjsip_cleanup_options_handling(void)
 static int sip_options_init_task(void *mgmt_serializer)
 {
 	management_serializer = mgmt_serializer;
-
-	shutdown_group = ast_serializer_shutdown_group_alloc();
-	if (!shutdown_group) {
-		return -1;
-	}
 
 	if (ast_sorcery_observer_add(ast_sip_get_sorcery(), "endpoint",
 		&endpoint_observer_callbacks)) {

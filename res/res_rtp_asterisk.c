@@ -138,7 +138,6 @@
 #define RTCP_PT_PSFB    AST_RTP_RTCP_PSFB
 
 #define RTP_MTU		1200
-#define DTMF_SAMPLE_RATE_MS    8 /*!< DTMF samples per millisecond */
 
 #define DEFAULT_DTMF_TIMEOUT (150 * (8000 / 1000))	/*!< samples */
 
@@ -229,7 +228,6 @@ static int dtls_mtu = DEFAULT_DTLS_MTU;
 #ifdef HAVE_PJPROJECT
 static int icesupport = DEFAULT_ICESUPPORT;
 static int stun_software_attribute = DEFAULT_STUN_SOFTWARE_ATTRIBUTE;
-static struct sockaddr_in stunaddr;
 static pj_str_t turnaddr;
 static int turnport = DEFAULT_TURN_PORT;
 static pj_str_t turnusername;
@@ -245,9 +243,16 @@ static ast_rwlock_t ice_acl_lock = AST_RWLOCK_INIT_VALUE;
 static struct ast_acl_list *stun_acl = NULL;
 static ast_rwlock_t stun_acl_lock = AST_RWLOCK_INIT_VALUE;
 
+static struct sockaddr_in stunaddr;
 /*! stunaddr recurring resolution */
 static ast_rwlock_t stunaddr_lock = AST_RWLOCK_INIT_VALUE;
 static struct ast_dns_query_recurring *stunaddr_resolver = NULL;
+/*! TTL from last successful query */
+static int stunaddr_ttl = 0;
+/*! The current hostname if stunaddr isn't an IP address */
+static char *stun_hostname = NULL;
+/*! Re-resolve hostname if TTL = 0? */
+static int stunaddr_reresolve_ttl_0 = 0;
 
 /*! \brief Pool factory used by pjlib to allocate memory. */
 static pj_caching_pool cachingpool;
@@ -434,6 +439,7 @@ struct ast_rtp {
 	unsigned int dtmf_timeout;        /*!< When this timestamp is reached we consider END frame lost and forcibly abort digit */
 	unsigned int dtmfsamples;
 	enum ast_rtp_dtmf_mode dtmfmode;  /*!< The current DTMF mode of the RTP stream */
+	unsigned int dtmf_samplerate_ms;  /*!< The sample rate of the current RTP stream in ms (sample rate / 1000) */
 	/* DTMF Transmission Variables */
 	unsigned int lastdigitts;
 	char sending_digit;	/*!< boolean - are we sending digits */
@@ -495,11 +501,11 @@ struct ast_rtp {
 
 	struct ast_rtp_ioqueue_thread *ioqueue; /*!< The ioqueue thread handling us */
 
-	char remote_ufrag[256];  /*!< The remote ICE username */
-	char remote_passwd[256]; /*!< The remote ICE password */
+	char remote_ufrag[257];  /*!< The remote ICE username */
+	char remote_passwd[257]; /*!< The remote ICE password */
 
-	char local_ufrag[256];  /*!< The local ICE username */
-	char local_passwd[256]; /*!< The local ICE password */
+	char local_ufrag[257];  /*!< The local ICE username */
+	char local_passwd[257]; /*!< The local ICE password */
 
 	struct ao2_container *ice_local_candidates;           /*!< The local ICE candidates */
 	struct ao2_container *ice_active_remote_candidates;   /*!< The remote ICE candidates */
@@ -553,6 +559,7 @@ struct ast_rtcp {
 	double rtt;			/*!< Last reported rtt */
 	double reported_jitter;	/*!< The contents of their last jitter entry in the RR in seconds */
 	unsigned int reported_lost;	/*!< Reported lost packets in their RR */
+	unsigned int last_reported_lost; /*!< Reported cumulative lost packets in the previous RR */
 
 	double reported_maxjitter; /*!< Maximum reported interarrival jitter */
 	double reported_minjitter; /*!< Minimum reported interarrival jitter */
@@ -623,7 +630,6 @@ struct rtp_red {
 	unsigned char len[AST_RED_MAX_GENERATION]; /*!< length of each generation */
 	int num_gen; /*!< Number of generations */
 	int schedid; /*!< Timer id */
-	int ti; /*!< How long to buffer data before send */
 	unsigned char t140red_data[64000];
 	unsigned char buf_data[64000]; /*!< buffered primary data */
 	int hdrlen;
@@ -698,7 +704,7 @@ static int __rtp_sendto(struct ast_rtp_instance *instance, void *buf, size_t siz
 
 #ifdef HAVE_PJPROJECT
 static void stunaddr_resolve_callback(const struct ast_dns_query *query);
-static int store_stunaddr_resolved(const struct ast_dns_query *query);
+static int store_stunaddr_resolved(const char *name, const struct ast_dns_result *result, int lock);
 #endif
 
 #if defined(HAVE_OPENSSL) && (OPENSSL_VERSION_NUMBER >= 0x10001000L) && !defined(OPENSSL_NO_SRTP)
@@ -1291,8 +1297,13 @@ static void ast_rtp_ice_set_role(struct ast_rtp_instance *instance, enum ast_rtp
 	}
 }
 
-/*! \pre instance is locked */
-static void ast_rtp_ice_add_cand(struct ast_rtp_instance *instance, struct ast_rtp *rtp,
+/*! \pre instance is locked
+ *
+ * \retval 1 if the candidate was added
+ * \retval 0 if the candidate was not added
+ *
+ */
+static int ast_rtp_ice_add_cand(struct ast_rtp_instance *instance, struct ast_rtp *rtp,
 	unsigned comp_id, unsigned transport_id, pj_ice_cand_type type, pj_uint16_t local_pref,
 	const pj_sockaddr_t *addr, const pj_sockaddr_t *base_addr, const pj_sockaddr_t *rel_addr,
 	int addr_len)
@@ -1304,7 +1315,7 @@ static void ast_rtp_ice_add_cand(struct ast_rtp_instance *instance, struct ast_r
 	pj_status_t status;
 
 	if (!rtp->ice) {
-		return;
+		return 0;
 	}
 
 	pj_thread_register_check();
@@ -1315,12 +1326,12 @@ static void ast_rtp_ice_add_cand(struct ast_rtp_instance *instance, struct ast_r
 		rtp->ice_local_candidates = ao2_container_alloc_list(AO2_ALLOC_OPT_LOCK_MUTEX, 0,
 			NULL, ice_candidate_cmp);
 		if (!rtp->ice_local_candidates) {
-			return;
+			return 0;
 		}
 	}
 
 	if (!(candidate = ao2_alloc(sizeof(*candidate), ast_rtp_ice_candidate_destroy))) {
-		return;
+		return 0;
 	}
 
 	candidate->foundation = ast_strndup(pj_strbuf(&foundation), pj_strlen(&foundation));
@@ -1346,7 +1357,7 @@ static void ast_rtp_ice_add_cand(struct ast_rtp_instance *instance, struct ast_r
 	if ((existing = ao2_find(rtp->ice_local_candidates, candidate, OBJ_POINTER))) {
 		ao2_ref(existing, -1);
 		ao2_ref(candidate, -1);
-		return;
+		return 0;
 	}
 
 	/* Release the instance lock to avoid deadlock with PJPROJECT group lock */
@@ -1361,7 +1372,7 @@ static void ast_rtp_ice_add_cand(struct ast_rtp_instance *instance, struct ast_r
 		ast_debug_ice(2, "(%p) ICE unable to add candidate: %s, %d\n", instance, ast_sockaddr_stringify(
 			&candidate->address), candidate->priority);
 		ao2_ref(candidate, -1);
-		return;
+		return 0;
 	}
 
 	/* By placing the candidate into the ICE session it will have produced the priority, so update the local candidate with it */
@@ -1372,6 +1383,8 @@ static void ast_rtp_ice_add_cand(struct ast_rtp_instance *instance, struct ast_r
 
 	ao2_link(rtp->ice_local_candidates, candidate);
 	ao2_ref(candidate, -1);
+
+	return 1;
 }
 
 /* PJPROJECT TURN callback */
@@ -1538,6 +1551,7 @@ static void rtp_ioqueue_thread_destroy(struct ast_rtp_ioqueue_thread *ioqueue)
 		pj_pool_t *temp_pool = ioqueue->pool;
 
 		ioqueue->pool = NULL;
+		pj_ioqueue_destroy(ioqueue->ioqueue);
 		pj_pool_release(temp_pool);
 	}
 
@@ -2078,12 +2092,14 @@ static int create_ephemeral_certificate(EVP_PKEY *keypair, X509 **certificate)
 #endif
 
 	/* Set the name and issuer */
-	if (!(name = X509_get_subject_name(cert))
-	   || !X509_NAME_add_entry_by_NID(name, NID_commonName, MBSTRING_ASC,
+	if (!(name = X509_NAME_new())
+		|| !X509_NAME_add_entry_by_NID(name, NID_commonName, MBSTRING_ASC,
 									  (unsigned char *) "asterisk", -1, -1, 0)
-	   || !X509_set_issuer_name(cert, name)) {
+		|| !X509_set_subject_name(cert, name)
+		|| !X509_set_issuer_name(cert, name)) {
 		goto error;
 	}
+	X509_NAME_free(name);
 
 	/* Sign it */
 	if (!X509_sign(cert, keypair, EVP_sha256())) {
@@ -2861,76 +2877,137 @@ static inline int rtcp_debug_test_addr(struct ast_sockaddr *addr)
 }
 
 #if defined(HAVE_OPENSSL) && (OPENSSL_VERSION_NUMBER >= 0x10001000L) && !defined(OPENSSL_NO_SRTP)
-/*! \pre instance is locked */
-static int dtls_srtp_handle_timeout(struct ast_rtp_instance *instance, int rtcp)
+/*!
+ * \brief Handles DTLS timer expiration
+ *
+ * \param instance
+ * \param timeout
+ * \param rtcp
+ *
+ * If DTLSv1_get_timeout() returns 0, it's an error or no timeout was set.
+ * We need to unref instance and stop the timer in this case.  Otherwise,
+ * new timeout may be a number of milliseconds or 0.  If it's 0, OpenSSL
+ * is telling us to call DTLSv1_handle_timeout() immediately so we'll set
+ * timeout to 1ms so we get rescheduled almost immediately.
+ *
+ * \retval  0 - success
+ * \retval -1 - failure
+ */
+static int dtls_srtp_handle_timeout(struct ast_rtp_instance *instance, int *timeout, int rtcp)
 {
 	struct ast_rtp *rtp = ast_rtp_instance_get_data(instance);
 	struct dtls_details *dtls = !rtcp ? &rtp->dtls : &rtp->rtcp->dtls;
 	struct timeval dtls_timeout;
+	int res = 0;
 
-	ast_debug_dtls(3, "(%p) DTLS srtp - handle timeout - rtcp=%d\n", instance, rtcp);
-	DTLSv1_handle_timeout(dtls->ssl);
+	res = DTLSv1_handle_timeout(dtls->ssl);
+	ast_debug_dtls(3, "(%p) DTLS srtp - handle timeout - rtcp=%d result: %d\n", instance, rtcp, res);
 
 	/* If a timeout can't be retrieved then this recurring scheduled item must stop */
-	if (!DTLSv1_get_timeout(dtls->ssl, &dtls_timeout)) {
+	res = DTLSv1_get_timeout(dtls->ssl, &dtls_timeout);
+	if (!res) {
+		/* Make sure we don't try to stop the timer later if it's already been stopped */
 		dtls->timeout_timer = -1;
-		return 0;
+		ao2_ref(instance, -1);
+		*timeout = 0;
+		ast_debug_dtls(3, "(%p) DTLS srtp - handle timeout - rtcp=%d get timeout failure\n", instance, rtcp);
+		return -1;
 	}
+	*timeout = dtls_timeout.tv_sec * 1000 + dtls_timeout.tv_usec / 1000;
+	if (*timeout == 0) {
+		/*
+		 * If DTLSv1_get_timeout() succeeded with a timeout of 0, OpenSSL
+		 * is telling us to call DTLSv1_handle_timeout() again now HOWEVER...
+		 * Do NOT be tempted to call DTLSv1_handle_timeout() and
+		 * DTLSv1_get_timeout() in a loop while the timeout is 0.  There is only
+		 * 1 thread running the scheduler for all PJSIP related RTP instances
+		 * so we don't want to delay here any more than necessary.  It's also
+		 * possible that an OpenSSL bug or change in behavior could cause
+		 * DTLSv1_get_timeout() to return 0 forever.  If that happens, we'll
+		 * be stuck here and no other RTP instances will get serviced.
+		 * This RTP instance is also locked while this callback runs so we
+		 * don't want to delay other threads that may need to lock this
+		 * RTP instance for their own purpose.
+		 *
+		 * Just set the timeout to 1ms and let the scheduler reschedule us
+		 * as quickly as possible.
+		 */
+		*timeout = 1;
+	}
+	ast_debug_dtls(3, "(%p) DTLS srtp - handle timeout - rtcp=%d timeout=%d\n", instance, rtcp, *timeout);
 
-	return dtls_timeout.tv_sec * 1000 + dtls_timeout.tv_usec / 1000;
+	return 0;
 }
 
 /* Scheduler callback */
 static int dtls_srtp_handle_rtp_timeout(const void *data)
 {
 	struct ast_rtp_instance *instance = (struct ast_rtp_instance *)data;
-	int reschedule;
+	int timeout = 0;
+	int res = 0;
 
 	ao2_lock(instance);
-	reschedule = dtls_srtp_handle_timeout(instance, 0);
+	res = dtls_srtp_handle_timeout(instance, &timeout, 0);
 	ao2_unlock(instance);
-	if (!reschedule) {
-		ao2_ref(instance, -1);
+	if (res < 0) {
+		/* Tells the scheduler to stop rescheduling */
+		return 0;
 	}
 
-	return reschedule;
+	/* Reschedule based on the timeout value */
+	return timeout;
 }
 
 /* Scheduler callback */
 static int dtls_srtp_handle_rtcp_timeout(const void *data)
 {
 	struct ast_rtp_instance *instance = (struct ast_rtp_instance *)data;
-	int reschedule;
+	int timeout = 0;
+	int res = 0;
 
 	ao2_lock(instance);
-	reschedule = dtls_srtp_handle_timeout(instance, 1);
+	res = dtls_srtp_handle_timeout(instance, &timeout, 1);
 	ao2_unlock(instance);
-	if (!reschedule) {
-		ao2_ref(instance, -1);
+	if (res < 0) {
+		/* Tells the scheduler to stop rescheduling */
+		return 0;
 	}
 
-	return reschedule;
+	/* Reschedule based on the timeout value */
+	return timeout;
 }
 
 static void dtls_srtp_start_timeout_timer(struct ast_rtp_instance *instance, struct ast_rtp *rtp, int rtcp)
 {
 	struct dtls_details *dtls = !rtcp ? &rtp->dtls : &rtp->rtcp->dtls;
+	ast_sched_cb cb = !rtcp ? dtls_srtp_handle_rtp_timeout : dtls_srtp_handle_rtcp_timeout;
 	struct timeval dtls_timeout;
+	int res = 0;
+	int timeout = 0;
 
-	if (DTLSv1_get_timeout(dtls->ssl, &dtls_timeout)) {
-		int timeout = dtls_timeout.tv_sec * 1000 + dtls_timeout.tv_usec / 1000;
+	ast_assert(dtls->timeout_timer == -1);
 
-		ast_assert(dtls->timeout_timer == -1);
+	res = DTLSv1_get_timeout(dtls->ssl, &dtls_timeout);
+	if (res == 0) {
+		ast_debug_dtls(3, "(%p) DTLS srtp - DTLSv1_get_timeout return an error or there was no timeout set for %s\n",
+			instance, rtcp ? "RTCP" : "RTP");
+		return;
+	}
 
-		ao2_ref(instance, +1);
-		if ((dtls->timeout_timer = ast_sched_add(rtp->sched, timeout,
-			!rtcp ? dtls_srtp_handle_rtp_timeout : dtls_srtp_handle_rtcp_timeout, instance)) < 0) {
-			ao2_ref(instance, -1);
-			ast_log(LOG_WARNING, "Scheduling '%s' DTLS retransmission for RTP instance [%p] failed.\n",
-				!rtcp ? "RTP" : "RTCP", instance);
-		} else {
-			ast_debug_dtls(3, "(%p) DTLS srtp - scheduled timeout timer for '%d'\n", instance, timeout);
-		}
+	timeout = dtls_timeout.tv_sec * 1000 + dtls_timeout.tv_usec / 1000;
+
+	ao2_ref(instance, +1);
+	/*
+	 * We want the timer to fire again based on calling DTLSv1_get_timeout()
+	 * inside the callback, not at a fixed interval.
+	 */
+	if ((dtls->timeout_timer = ast_sched_add_variable(rtp->sched, timeout, cb, instance, 1)) < 0) {
+		ao2_ref(instance, -1);
+		ast_log(LOG_WARNING, "Scheduling '%s' DTLS retransmission for RTP instance [%p] failed.\n",
+			!rtcp ? "RTP" : "RTCP", instance);
+	} else {
+		ast_debug_dtls(3, "(%p) DTLS srtp - scheduled timeout timer for '%d' %s\n",
+			instance, timeout, rtcp ? "RTCP" : "RTP");
 	}
 }
 
@@ -3207,6 +3284,18 @@ static int __rtp_recvfrom(struct ast_rtp_instance *instance, void *buf, size_t s
 
 		ast_debug_dtls(3, "(%p) DTLS - __rtp_recvfrom rtp=%p - Got SSL packet '%d'\n", instance, rtp, *in);
 
+#ifdef HAVE_PJPROJECT
+		/* If this packet arrived via TURN/ICE loopback re-injection,
+		 * substitute the real remote address before the candidate check
+		 * otherwise the DTLS check will see 127.0.0.1 and drop the packet.
+		 */
+		if (!ast_sockaddr_isnull(&rtp->rtp_loop) && !ast_sockaddr_cmp(&rtp->rtp_loop, sa)) {
+			ast_rtp_instance_get_remote_address(instance, sa);
+		} else if (rtcp && !ast_sockaddr_isnull(&rtp->rtcp_loop) && !ast_sockaddr_cmp(&rtp->rtcp_loop, sa)) {
+			ast_sockaddr_copy(sa, &rtp->rtcp->them);
+		}
+#endif
+
 		/*
 		 * If ICE is in use, we can prevent a possible DOS attack
 		 * by allowing DTLS protocol messages (client hello, etc)
@@ -3391,6 +3480,16 @@ static int __rtp_sendto(struct ast_rtp_instance *instance, void *buf, size_t siz
 	struct ast_rtp *transport_rtp = ast_rtp_instance_get_data(transport);
 	struct ast_srtp *srtp = ast_rtp_instance_get_srtp(transport, rtcp);
 	int res;
+#if defined(HAVE_OPENSSL) && (OPENSSL_VERSION_NUMBER >= 0x10001000L) && !defined(OPENSSL_NO_SRTP)
+	char *out = buf;
+	struct dtls_details *dtls = (!rtcp || rtp->rtcp->type == AST_RTP_INSTANCE_RTCP_MUX) ? &rtp->dtls : &rtp->rtcp->dtls;
+
+	/* Don't send RTP if DTLS hasn't finished yet */
+	if (dtls->ssl && ((*out < 20) || (*out > 63)) && dtls->connection == AST_RTP_DTLS_CONNECTION_NEW) {
+		*via_ice = 0;
+		return 0;
+	}
+#endif
 
 	*via_ice = 0;
 
@@ -3414,18 +3513,26 @@ static int __rtp_sendto(struct ast_rtp_instance *instance, void *buf, size_t siz
 		/* Release the instance lock to avoid deadlock with PJPROJECT group lock */
 		ice = transport_rtp->ice;
 		ao2_ref(ice, +1);
-		if (instance == transport) {
-			ao2_unlock(instance);
-		}
+		ao2_ref(transport, +1);
+		ao2_unlock(instance);
 		status = pj_ice_sess_send_data(ice->real_ice, component, temp, len);
 		ao2_ref(ice, -1);
-		if (instance == transport) {
-			ao2_lock(instance);
-		}
+		ao2_lock(instance);
 		if (status == PJ_SUCCESS) {
 			*via_ice = 1;
+			ao2_ref(transport, -1);
 			return len;
 		}
+		if (transport != (rtp->bundled ? rtp->bundled : instance)) {
+			/*
+			 * In case the transport was bundled or un-bundled while we were unlocked don't
+			 * fall through to sending using the transport instance as we may no longer be
+			 * associated with it.
+			 */
+			ao2_ref(transport, -1);
+			return 0;
+		}
+		ao2_ref(transport, -1);
 	}
 #endif
 
@@ -3495,9 +3602,13 @@ static void calc_mean_and_standard_deviation(double new_sample, double *mean, do
 	*std_dev = sqrt((last_sum_of_squares + (delta1 * delta2)) / *count);
 }
 
-static int create_new_socket(const char *type, int af)
+static int create_new_socket(const char *type, struct ast_sockaddr *bind_addr)
 {
-	int sock = ast_socket_nonblock(af, SOCK_DGRAM, 0);
+	int af, sock;
+
+	af = ast_sockaddr_is_ipv4(bind_addr) ? AF_INET  :
+	     ast_sockaddr_is_ipv6(bind_addr) ? AF_INET6 : -1;
+	sock = ast_socket_nonblock(af, SOCK_DGRAM, 0);
 
 	if (sock < 0) {
 		ast_log(LOG_WARNING, "Unable to allocate %s socket: %s\n", type, strerror(errno));
@@ -3507,6 +3618,15 @@ static int create_new_socket(const char *type, int af)
 #ifdef SO_NO_CHECK
 	if (nochecksums) {
 		setsockopt(sock, SOL_SOCKET, SO_NO_CHECK, &nochecksums, sizeof(nochecksums));
+	}
+#endif
+
+#ifdef HAVE_SOCK_IPV6_V6ONLY
+	if (AF_INET6 == af && ast_sockaddr_is_any(bind_addr)) {
+		/* ICE relies on dual-stack behavior. Ensure it is enabled. */
+		if (setsockopt(sock, IPPROTO_IPV6, IPV6_V6ONLY, &(int){0}, sizeof(int)) != 0) {
+			ast_log(LOG_WARNING, "setsockopt IPV6_V6ONLY=0 failed: %s\n", strerror(errno));
+		}
 	}
 #endif
 
@@ -3652,17 +3772,86 @@ static int stun_address_is_blacklisted(const struct ast_sockaddr *addr)
 	return result;
 }
 
+/*!
+ * \brief Check whether an interface address can be used as an ICE host candidate.
+ *
+ * The interface must be up, have an assigned IPv4 or IPv6 address, and use an
+ * address family compatible with the RTP bind address. Loopback IPv4 and IPv6
+ * addresses are rejected, as is the IPv4 0.0.0.0/8 range. If the address is
+ * eligible, it is copied into \a address for use by the caller.
+ *
+ * \param ia Interface address to check.
+ * \param address Output for the converted interface address.
+ * \param af_inet_ok Whether IPv4 candidates are allowed.
+ * \param af_inet6_ok Whether IPv6 candidates are allowed.
+ *
+ * \retval 1 The interface address is eligible and was copied into \a address.
+ * \retval 0 The interface address should be skipped.
+ */
+static int rtp_ice_check_host_address(const struct ifaddrs *ia, struct ast_sockaddr *address,
+	int af_inet_ok, int af_inet6_ok)
+{
+	/* Interface is either not UP or doesn't have an address assigned,
+	 * eg, a ppp that just completed LCP but no IPCP yet */
+	if (!ia->ifa_addr || (ia->ifa_flags & IFF_UP) == 0) {
+		return 0;
+	}
+
+	/* Filter out non-IPvX addresses, eg, link-layer */
+	if (ia->ifa_addr->sa_family != AF_INET && ia->ifa_addr->sa_family != AF_INET6) {
+		return 0;
+	}
+
+	ast_sockaddr_from_sockaddr(address, ia->ifa_addr);
+
+	if (ia->ifa_addr->sa_family == AF_INET) {
+		const struct sockaddr_in *sa_in = (struct sockaddr_in *) ia->ifa_addr;
+
+		if (!af_inet_ok) {
+			return 0;
+		}
+
+		/* Skip 127.0.0.0/8 (loopback). Don't use IFF_LOOPBACK since one
+		 * could assign usable publics to loopback. */
+		if ((sa_in->sin_addr.s_addr & htonl(0xFF000000)) == htonl(0x7F000000)) {
+			return 0;
+		}
+
+		/* Skip 0.0.0.0/8 based on RFC1122 and pjproject. */
+		if ((sa_in->sin_addr.s_addr & htonl(0xFF000000)) == 0) {
+			return 0;
+		}
+	} else {
+		if (!af_inet6_ok || !ast_sockaddr_cmp_addr(&lo6, address)) {
+			return 0;
+		}
+	}
+
+	return 1;
+}
+
 /*! \pre instance is locked */
 static void rtp_add_candidates_to_ice(struct ast_rtp_instance *instance, struct ast_rtp *rtp, struct ast_sockaddr *addr, int port, int component,
-				      int transport)
+					  int transport)
 {
 	unsigned int count = 0;
+	unsigned int maximum;
+	unsigned int preferred_index = 65535;
 	struct ifaddrs *ifa, *ia;
 	struct ast_sockaddr tmp;
 	pj_sockaddr pjtmp;
 	struct ast_ice_host_candidate *candidate;
 	int af_inet_ok = 0, af_inet6_ok = 0;
 	struct sockaddr_in stunaddr_copy;
+	int stunaddr_ttl_copy = 0;
+	char *stun_hostname_copy = NULL;
+
+	/* If we have reached the maximum number of ICE candidates, return as pjnath
+	 * will reject additional ones. */
+	if (rtp->ice->real_ice->lcand_cnt >= PJ_ICE_MAX_CAND) {
+		return;
+	}
+	maximum = PJ_ICE_MAX_CAND - rtp->ice->real_ice->lcand_cnt;
 
 	if (ast_sockaddr_is_ipv4(addr)) {
 		af_inet_ok = 1;
@@ -3678,49 +3867,46 @@ static void rtp_add_candidates_to_ice(struct ast_rtp_instance *instance, struct 
 				instance, strerror(errno));
 	} else {
 		ast_debug_ice(2, "(%p) ICE add system candidates\n", instance);
-		/* Iterate through the list of addresses obtained from the system,
-		 * until we've iterated through all of them, or accepted
-		 * PJ_ICE_MAX_CAND candidates */
-		for (ia = ifa; ia && count < PJ_ICE_MAX_CAND; ia = ia->ifa_next) {
-			/* Interface is either not UP or doesn't have an address assigned,
-			 * eg, a ppp that just completed LCP but no IPCP yet */
-			if (!ia->ifa_addr || (ia->ifa_flags & IFF_UP) == 0) {
+		/* Add local addresses first so a matching mapped address does not lower its priority. */
+		for (ia = ifa; ia && count < maximum; ia = ia->ifa_next) {
+			/* should we include this address */
+			unsigned int include_local_address = 1;
+
+			if (!rtp_ice_check_host_address(ia, &tmp, af_inet_ok, af_inet6_ok)) {
 				continue;
 			}
 
-			/* Filter out non-IPvX addresses, eg, link-layer */
-			if (ia->ifa_addr->sa_family != AF_INET && ia->ifa_addr->sa_family != AF_INET6) {
+			/* Pull in the host candidates from [ice_host_candidates] */
+			AST_RWLIST_RDLOCK(&host_candidates);
+			AST_LIST_TRAVERSE(&host_candidates, candidate, next) {
+				if (!ast_sockaddr_cmp(&candidate->local, &tmp)) {
+					include_local_address = candidate->include_local;
+					break;
+				}
+			}
+			AST_RWLIST_UNLOCK(&host_candidates);
+
+			if (!include_local_address || rtp_address_is_ice_blacklisted(&tmp)) {
 				continue;
 			}
 
-			ast_sockaddr_from_sockaddr(&tmp, ia->ifa_addr);
+			ast_sockaddr_to_pj_sockaddr(&tmp, &pjtmp);
+			pj_sockaddr_set_port(&pjtmp, port);
+			if (ast_rtp_ice_add_cand(instance, rtp, component, transport,
+				PJ_ICE_CAND_TYPE_HOST, preferred_index, &pjtmp, &pjtmp, NULL,
+				pj_sockaddr_get_len(&pjtmp))) {
+				--preferred_index;
+				++count;
+			}
+		}
 
-			if (ia->ifa_addr->sa_family == AF_INET) {
-				const struct sockaddr_in *sa_in = (struct sockaddr_in*)ia->ifa_addr;
-				if (!af_inet_ok) {
-					continue;
-				}
+		/* Add mapped addresses using the remaining, lower preference values. */
+		for (ia = ifa; ia && count < maximum; ia = ia->ifa_next) {
+			unsigned int add_mapped = 0;
+			struct ast_sockaddr mapped_address;
 
-				/* Skip 127.0.0.0/8 (loopback) */
-				/* Don't use IFF_LOOPBACK check since one could assign usable
-				 * publics to the loopback */
-				if ((sa_in->sin_addr.s_addr & htonl(0xFF000000)) == htonl(0x7F000000)) {
-					continue;
-				}
-
-				/* Skip 0.0.0.0/8 based on RFC1122, and from pjproject */
-				if ((sa_in->sin_addr.s_addr & htonl(0xFF000000)) == 0) {
-					continue;
-				}
-			} else { /* ia->ifa_addr->sa_family == AF_INET6 */
-				if (!af_inet6_ok) {
-					continue;
-				}
-
-				/* Filter ::1 */
-				if (!ast_sockaddr_cmp_addr(&lo6, &tmp)) {
-					continue;
-				}
+			if (!rtp_ice_check_host_address(ia, &tmp, af_inet_ok, af_inet6_ok)) {
+				continue;
 			}
 
 			/* Pull in the host candidates from [ice_host_candidates] */
@@ -3733,17 +3919,8 @@ static void rtp_add_candidates_to_ice(struct ast_rtp_instance *instance, struct 
 					 * a local address to a blacklisted address, but honour it
 					 * anyway. */
 					if (!rtp_address_is_ice_blacklisted(&candidate->advertised)) {
-						ast_sockaddr_to_pj_sockaddr(&candidate->advertised, &pjtmp);
-						pj_sockaddr_set_port(&pjtmp, port);
-						ast_rtp_ice_add_cand(instance, rtp, component, transport,
-								PJ_ICE_CAND_TYPE_HOST, 65535, &pjtmp, &pjtmp, NULL,
-								pj_sockaddr_get_len(&pjtmp));
-						++count;
-					}
-
-					if (!candidate->include_local) {
-						/* We don't want to advertise the actual address */
-						ast_sockaddr_setnull(&tmp);
+						ast_sockaddr_copy(&mapped_address, &candidate->advertised);
+						add_mapped = 1;
 					}
 
 					break;
@@ -3751,48 +3928,111 @@ static void rtp_add_candidates_to_ice(struct ast_rtp_instance *instance, struct 
 			}
 			AST_RWLIST_UNLOCK(&host_candidates);
 
-			/* we had an entry in [ice_host_candidates] that matched, and
-			 * didn't have include_local_address set.  Alternatively, adding
-			 * that match resulted in us going to PJ_ICE_MAX_CAND */
-			if (ast_sockaddr_isnull(&tmp) || count == PJ_ICE_MAX_CAND) {
-				continue;
+			if (add_mapped) {
+				ast_sockaddr_to_pj_sockaddr(&mapped_address, &pjtmp);
+				pj_sockaddr_set_port(&pjtmp, port);
+				if (ast_rtp_ice_add_cand(instance, rtp, component, transport,
+					PJ_ICE_CAND_TYPE_HOST, preferred_index, &pjtmp, &pjtmp, NULL,
+					pj_sockaddr_get_len(&pjtmp))) {
+					--preferred_index;
+					++count;
+				}
 			}
-
-			if (rtp_address_is_ice_blacklisted(&tmp)) {
-				continue;
-			}
-
-			ast_sockaddr_to_pj_sockaddr(&tmp, &pjtmp);
-			pj_sockaddr_set_port(&pjtmp, port);
-			ast_rtp_ice_add_cand(instance, rtp, component, transport,
-					PJ_ICE_CAND_TYPE_HOST, 65535, &pjtmp, &pjtmp, NULL,
-					pj_sockaddr_get_len(&pjtmp));
-			++count;
 		}
 		freeifaddrs(ifa);
 	}
 
+	/*
+	 * Snap copies of the stun info with the stunaddr_lock held because
+	 * recurring DNS lookup could be happening in another thread.
+	 */
 	ast_rwlock_rdlock(&stunaddr_lock);
 	memcpy(&stunaddr_copy, &stunaddr, sizeof(stunaddr));
+	stunaddr_ttl_copy = stunaddr_ttl;
+	stun_hostname_copy = ast_strdupa(S_OR(stun_hostname, ""));
 	ast_rwlock_unlock(&stunaddr_lock);
 
 	/* If configured to use a STUN server to get our external mapped address do so */
-	if (stunaddr_copy.sin_addr.s_addr && !stun_address_is_blacklisted(addr) &&
+	if ( (!ast_strlen_zero(stun_hostname_copy) || stunaddr_copy.sin_addr.s_addr)
+		&& !stun_address_is_blacklisted(addr) &&
 		(ast_sockaddr_is_ipv4(addr) || ast_sockaddr_is_any(addr)) &&
-		count < PJ_ICE_MAX_CAND) {
+		count < maximum) {
 		struct sockaddr_in answer;
 		int rsp;
 
-		ast_debug_category(3, AST_DEBUG_CATEGORY_ICE | AST_DEBUG_CATEGORY_STUN,
+		ast_debug_category(2, AST_DEBUG_CATEGORY_ICE | AST_DEBUG_CATEGORY_STUN,
 			"(%p) ICE request STUN %s %s candidate\n", instance,
 			transport == AST_TRANSPORT_UDP ? "UDP" : "TCP",
 			component == AST_RTP_ICE_COMPONENT_RTP ? "RTP" : "RTCP");
 
 		/*
 		 * The instance should not be locked because we can block
-		 * waiting for a STUN respone.
+		 * waiting for stunaddr_lock and/or a STUN respone.
 		 */
 		ao2_unlock(instance);
+
+		/*
+		 * If stunaddr_ttl is 0 and stun_hostname is set, then "stunaddr" was set to a
+		 * hostname in rtp.conf but the last attempt at resolution returned a TTL = 0
+		 * (don't cache) and periodic resolution was cancelled. Theoretically, as long
+		 * as TTL = 0, we should do a synchronous lookup before every use of the address
+		 * but historically (and incorrectly), we just kept on using the cached result
+		 * forever.
+		 *
+		 * Now, if the "stunaddr_reresolve_ttl_0" parameter in rtp.conf set set to yes,
+		 * we'll use the cached value for the current call setup (because we don't
+		 * want to hold up the call for a synchronous DNS lookup) but restart periodic
+		 * resolution.  It's not obvious but restarting periodic resolution actually
+		 * just triggers an asynchronous lookup which calls our stunaddr_resolve_callback
+		 * then reschedules itself if the result has a TTL > 0.
+		 *
+		 * The bottom line is that it's not really an issue if THIS call setup attempt
+		 * uses a stale cached entry if TTL = 0 as long as we trigger a re-resolution
+		 * fairly quickly and keep doing it as long as TTL = 0.
+		 *
+		 */
+		ast_debug_stun(2, "Checking stunaddr_reresolve_ttl_0: %s TTL: %d Host: %s resolver: %p\n",
+			AST_CLI_YESNO(stunaddr_reresolve_ttl_0), stunaddr_ttl_copy, stun_hostname_copy,
+			stunaddr_resolver);
+
+		if (stunaddr_reresolve_ttl_0 && stunaddr_ttl_copy == 0
+			&& !ast_strlen_zero(stun_hostname_copy) && !stunaddr_resolver) {
+
+			/*
+			 * We need the write lock becausae we might be setting stunaddr_resolver.
+			 */
+			ast_rwlock_wrlock(&stunaddr_lock);
+
+			/*
+			 * Now that we have the write lock, check whether we still need to resolve.
+			 * It's possible that another thread got here first.  It's also possible that
+			 * a reload changed the "stunaddr" parameter to an IP address (which clears
+			 * stun_hostname) so we don't need resolution at all any more.
+			 */
+			if (stunaddr_ttl == 0 && !ast_strlen_zero(stun_hostname) && !stunaddr_resolver) {
+				ast_debug_stun(2, "Restarting recurring resolution for stun server '%s'\n",
+					stun_hostname);
+				/*
+				 * This will return immediately after triggering an async lookup
+				 * and scheduling the next lookup.  stunaddr_resolve_callback will be
+				 * called from another thread.
+				 */
+				stunaddr_resolver = ast_dns_resolve_recurring(stun_hostname, T_A, C_IN,
+					&stunaddr_resolve_callback, NULL);
+				if (!stunaddr_resolver) {
+					ast_log(LOG_ERROR, "Failed to setup recurring DNS resolution of stunaddr '%s'",
+						stun_hostname);
+				}
+			} else {
+				ast_debug_stun(2, "stun TTL: %d H: %s. Re-resolution skipped because another thread took care of it.\n",
+					stunaddr_ttl, stun_hostname);
+			}
+
+			ast_rwlock_unlock(&stunaddr_lock);
+		} else {
+			ast_debug_stun(2, "stun TTL: %d H: %s. Re-resolution not needed or disabled.\n", stunaddr_ttl, stun_hostname);
+		}
+
 		rsp = ast_stun_request(component == AST_RTP_ICE_COMPONENT_RTCP
 			? rtp->rtcp->s : rtp->s, &stunaddr_copy, NULL, &answer);
 		ao2_lock(instance);
@@ -3964,29 +4204,44 @@ static int ice_create(struct ast_rtp_instance *instance, struct ast_sockaddr *ad
 }
 #endif
 
+/* Allocate an RTP transport with timer state safe for cleanup on failure. */
 static int rtp_allocate_transport(struct ast_rtp_instance *instance, struct ast_rtp *rtp)
 {
 	int x, startplace, i, maxloops;
+	unsigned int port_start, port_end;
+
+#if defined(HAVE_OPENSSL) && (OPENSSL_VERSION_NUMBER >= 0x10001000L) && !defined(OPENSSL_NO_SRTP)
+	rtp->rekeyid = -1;
+	rtp->dtls.timeout_timer = -1;
+#endif
 
 	rtp->strict_rtp_state = (strictrtp ? STRICT_RTP_CLOSED : STRICT_RTP_OPEN);
 
+	/* Determine the port range to use: per-instance override or global */
+	port_start = ast_rtp_instance_get_port_start(instance);
+	port_end = ast_rtp_instance_get_port_end(instance);
+	if (port_start > 0 && port_end > 0 && port_end > port_start) {
+		ast_debug_rtp(1, "(%p) RTP using per-instance port range %d-%d\n",
+			instance, port_start, port_end);
+	} else {
+		port_start = rtpstart;
+		port_end = rtpend;
+	}
+
 	/* Create a new socket for us to listen on and use */
-	if ((rtp->s =
-	     create_new_socket("RTP",
-			       ast_sockaddr_is_ipv4(&rtp->bind_address) ? AF_INET  :
-			       ast_sockaddr_is_ipv6(&rtp->bind_address) ? AF_INET6 : -1)) < 0) {
+	if ((rtp->s = create_new_socket("RTP", &rtp->bind_address)) < 0) {
 		ast_log(LOG_WARNING, "Failed to create a new socket for RTP instance '%p'\n", instance);
 		return -1;
 	}
 
 	/* Now actually find a free RTP port to use */
-	x = (ast_random() % (rtpend - rtpstart)) + rtpstart;
+	x = (ast_random() % (port_end - port_start)) + port_start;
 	x = x & ~1;
 	startplace = x;
 
 	/* Protection against infinite loops in the case there is a potential case where the loop is not broken such as an odd
 	   start port sneaking in (even though this condition is checked at load.) */
-	maxloops = rtpend - rtpstart;
+	maxloops = port_end - port_start;
 	for (i = 0; i <= maxloops; i++) {
 		ast_sockaddr_set_port(&rtp->bind_address, x);
 		/* Try to bind, this will tell us whether the port is available or not */
@@ -3998,8 +4253,8 @@ static int rtp_allocate_transport(struct ast_rtp_instance *instance, struct ast_
 		}
 
 		x += 2;
-		if (x > rtpend) {
-			x = (rtpstart + 1) & ~1;
+		if (x > port_end) {
+			x = (port_start + 1) & ~1;
 		}
 
 		/* See if we ran out of ports or if the bind actually failed because of something other than the address being in use */
@@ -4030,11 +4285,6 @@ static int rtp_allocate_transport(struct ast_rtp_instance *instance, struct ast_
 			ast_sockaddr_copy(&rtp->ice_original_rtp_addr, &rtp->bind_address);
 		}
 	}
-#endif
-
-#if defined(HAVE_OPENSSL) && (OPENSSL_VERSION_NUMBER >= 0x10001000L) && !defined(OPENSSL_NO_SRTP)
-	rtp->rekeyid = -1;
-	rtp->dtls.timeout_timer = -1;
 #endif
 
 	return 0;
@@ -4150,7 +4400,7 @@ static int ast_rtp_new(struct ast_rtp_instance *instance,
 	/* Set default parameters on the newly created RTP structure */
 	rtp->ssrc = ast_random();
 	ast_uuid_generate_str(rtp->cname, sizeof(rtp->cname));
-	rtp->seqno = ast_random() & 0x7fff;
+	rtp->seqno = ast_random() & 0xffff;
 	rtp->expectedrxseqno = -1;
 	rtp->expectedseqno = -1;
 	rtp->rxstart = -1;
@@ -4283,9 +4533,10 @@ static int ast_rtp_dtmf_begin(struct ast_rtp_instance *instance, char digit)
 {
 	struct ast_rtp *rtp = ast_rtp_instance_get_data(instance);
 	struct ast_sockaddr remote_address = { {0,} };
-	int hdrlen = 12, res = 0, i = 0, payload = 101;
+	int hdrlen = 12, res = 0, i = 0, payload = -1, sample_rate = -1;
 	char data[256];
 	unsigned int *rtpheader = (unsigned int*)data;
+	RAII_VAR(struct ast_format *, payload_format, NULL, ao2_cleanup);
 
 	ast_rtp_instance_get_remote_address(instance, &remote_address);
 
@@ -4310,12 +4561,52 @@ static int ast_rtp_dtmf_begin(struct ast_rtp_instance *instance, char digit)
 		return -1;
 	}
 
-	/* Grab the payload that they expect the RFC2833 packet to be received in */
-	payload = ast_rtp_codecs_payload_code_tx(ast_rtp_instance_get_codecs(instance), 0, NULL, AST_RTP_DTMF);
+
+	/* g722 is a 16K codec that masquerades as an 8K codec within RTP. ast_rtp_get_rate was written specifically to
+	   handle this. If we use the actual sample rate of g722 in this scenario and there is a 16K telephone-event on
+	   offer, we will end up using that instead of the 8K rate telephone-event that is expected with g722. */
+	if (rtp->lasttxformat == ast_format_none) {
+		/* No audio frames have been written yet so we have to lookup both the preferred payload type and bitrate. */
+		payload_format = ast_rtp_codecs_get_preferred_format(ast_rtp_instance_get_codecs(instance));
+		if (payload_format) {
+			/* If we have a preferred type, use that. Otherwise default to 8K. */
+			sample_rate = ast_rtp_get_rate(payload_format);
+		}
+	} else {
+		sample_rate = ast_rtp_get_rate(rtp->lasttxformat);
+	}
+
+	if (sample_rate != -1) {
+		payload = ast_rtp_codecs_payload_code_tx_sample_rate(ast_rtp_instance_get_codecs(instance), 0, NULL, AST_RTP_DTMF, sample_rate);
+	}
+
+	if (payload == -1 ||
+		!ast_rtp_payload_mapping_tx_is_present(
+			ast_rtp_instance_get_codecs(instance), ast_rtp_codecs_get_payload(ast_rtp_instance_get_codecs(instance), payload))) {
+		/* Fall back to the preferred DTMF payload type and sample rate as either we couldn't find an audio codec to try and match
+		   sample rates with or we could, but a telephone-event matching that audio codec's sample rate was not included in the
+		   sdp negotiated by the far end. */
+		payload = ast_rtp_codecs_get_preferred_dtmf_format_pt(ast_rtp_instance_get_codecs(instance));
+		sample_rate = ast_rtp_codecs_get_preferred_dtmf_format_rate(ast_rtp_instance_get_codecs(instance));
+	}
+
+	/* The sdp negotiation has not yeilded a usable RFC 2833/4733 format. Try a default-rate one as a last resort. */
+	if (payload == -1 || sample_rate == -1) {
+		sample_rate = DEFAULT_DTMF_SAMPLE_RATE_MS;
+		payload = ast_rtp_codecs_payload_code_tx(ast_rtp_instance_get_codecs(instance), 0, NULL, AST_RTP_DTMF);
+	}
+	/* Even trying a default payload has failed. We are trying to send a digit outside of what was negotiated for. */
+	if (payload == -1) {
+		return -1;
+	}
+
+	ast_test_suite_event_notify("DTMF_BEGIN", "Digit: %d\r\nPayload: %d\r\nRate: %d\r\n", digit, payload, sample_rate);
+	ast_debug(1, "Sending digit '%d' at rate %d with payload %d\n", digit, sample_rate, payload);
 
 	rtp->dtmfmute = ast_tvadd(ast_tvnow(), ast_tv(0, 500000));
 	rtp->send_duration = 160;
-	rtp->lastts += calc_txstamp(rtp, NULL) * DTMF_SAMPLE_RATE_MS;
+	rtp->dtmf_samplerate_ms = (sample_rate / 1000);
+	rtp->lastts += calc_txstamp(rtp, NULL) * rtp->dtmf_samplerate_ms;
 	rtp->lastdigitts = rtp->lastts + rtp->send_duration;
 
 	/* Create the actual packet that we will be sending */
@@ -4394,7 +4685,7 @@ static int ast_rtp_dtmf_continuation(struct ast_rtp_instance *instance)
 	/* And now we increment some values for the next time we swing by */
 	rtp->seqno++;
 	rtp->send_duration += 160;
-	rtp->lastts += calc_txstamp(rtp, NULL) * DTMF_SAMPLE_RATE_MS;
+	rtp->lastts += calc_txstamp(rtp, NULL) * rtp->dtmf_samplerate_ms;
 
 	return 0;
 }
@@ -4472,7 +4763,7 @@ static int ast_rtp_dtmf_end_with_duration(struct ast_rtp_instance *instance, cha
 	res = 0;
 
 	/* Oh and we can't forget to turn off the stuff that says we are sending DTMF */
-	rtp->lastts += calc_txstamp(rtp, NULL) * DTMF_SAMPLE_RATE_MS;
+	rtp->lastts += calc_txstamp(rtp, NULL) * rtp->dtmf_samplerate_ms;
 
 	/* Reset the smoother as the delivery time stored in it is now out of date */
 	if (rtp->smoother) {
@@ -5050,7 +5341,7 @@ static int rtp_raw_write(struct ast_rtp_instance *instance, struct ast_frame *fr
 {
 	struct ast_rtp *rtp = ast_rtp_instance_get_data(instance);
 	int pred, mark = 0;
-	unsigned int ms = calc_txstamp(rtp, &frame->delivery);
+	unsigned int ms;
 	struct ast_sockaddr remote_address = { {0,} };
 	int rate = ast_rtp_get_rate(frame->subclass.format) / 1000;
 	unsigned int seqno;
@@ -5065,6 +5356,9 @@ static int rtp_raw_write(struct ast_rtp_instance *instance, struct ast_frame *fr
 	if (rtp->sending_digit) {
 		return 0;
 	}
+
+	/* Suppressed audio must not consume elapsed transmit time. */
+	ms = calc_txstamp(rtp, &frame->delivery);
 
 #ifdef TEST_FRAMEWORK
 	if (test && test->send_report) {
@@ -5293,6 +5587,17 @@ static struct ast_frame *red_t140_to_red(struct rtp_red *red)
 	/* Store length of each generation and primary data length*/
 	for (i = 0; i < red->num_gen; i++)
 		red->len[i] = red->len[i+1];
+
+	/*
+	 * RED generation payload sizes are limited to 255 (UCHAR_MAX) bytes by virtue of
+	 * red->len being an array of usigned chars.  If the new primary payload exceeds that,
+	 * we're going to truncate it to 255.
+	 */
+	if (red->t140.datalen > UCHAR_MAX) {
+		ast_log(LOG_WARNING, "New T.140 frame of %d bytes exceeds max of %u. Discarding %d bytes.\n",
+			red->t140.datalen, UCHAR_MAX, red->t140.datalen - UCHAR_MAX);
+		red->t140.datalen = UCHAR_MAX;
+	}
 	red->len[i] = red->t140.datalen;
 
 	/* write each generation length in red header */
@@ -5503,7 +5808,7 @@ static int ast_rtp_write(struct ast_rtp_instance *instance, struct ast_frame *fr
 	format = frame->subclass.format;
 	if (ast_format_cmp(rtp->lasttxformat, format) == AST_FORMAT_CMP_NOT_EQUAL) {
 		/* Oh dear, if the format changed we will have to set up a new smoother */
-		ast_debug_rtp(1, "(%s) RTP ooh, format changed from %s to %s\n",
+		ast_debug_rtp(3, "(%s) RTP ooh, format changed from %s to %s\n",
 			ast_rtp_instance_get_channel_id(instance),
 			ast_format_get_name(rtp->lasttxformat),
 			ast_format_get_name(frame->subclass.format));
@@ -6083,6 +6388,10 @@ static int update_rtt_stats(struct ast_rtp *rtp, unsigned int lsr, unsigned int 
 	timeval2ntp(now, &msw, &lsw);
 
 	lsr_a = ((msw & 0x0000ffff) << 16) | ((lsw & 0xffff0000) >> 16);
+	if (lsr_a - dlsr < lsr) {
+		return 1;
+	}
+
 	rtt = lsr_a - lsr - dlsr;
 	rtt_msw = (rtt & 0xffff0000) >> 16;
 	rtt_lsw = (rtt & 0x0000ffff);
@@ -6102,11 +6411,8 @@ static int update_rtt_stats(struct ast_rtp *rtp, unsigned int lsr, unsigned int 
 	 */
 	rtt_tv.tv_usec = (rtt_lsw * 15625) >> 10;
 	rtp->rtcp->rtt = (double)rtt_tv.tv_sec + ((double)rtt_tv.tv_usec / 1000000);
-	if (lsr_a - dlsr < lsr) {
-		return 1;
-	}
-
 	rtp->rtcp->accumulated_transit += rtp->rtcp->rtt;
+
 	if (rtp->rtcp->rtt_count == 0 || rtp->rtcp->minrtt > rtp->rtcp->rtt) {
 		rtp->rtcp->minrtt = rtp->rtcp->rtt;
 	}
@@ -6154,7 +6460,20 @@ static void update_lost_stats(struct ast_rtp *rtp, unsigned int lost_packets)
 	double reported_lost;
 
 	rtp->rtcp->reported_lost = lost_packets;
-	reported_lost = (double)rtp->rtcp->reported_lost;
+
+	/*
+	 * lost_packets contains the cumulative number of lost packets as reported in
+	 * the peer's RTCP RR/SR report block (RFC 3550). Calculate the number of lost
+	 * packets in the current interval based on the difference from the previous
+	 * count.
+	 */
+	reported_lost = (double)lost_packets - (double)rtp->rtcp->last_reported_lost;
+	rtp->rtcp->last_reported_lost = lost_packets;
+
+	if (reported_lost < 0) {
+		reported_lost = 0;
+	}
+
 	if (rtp->rtcp->reported_lost_count == 0) {
 		rtp->rtcp->reported_minlost = reported_lost;
 	}
@@ -6209,9 +6528,16 @@ static double calc_media_experience_score(struct ast_rtp_instance *instance,
 	 * jitter scaled according to its standard deviation. The scaling is done in order
 	 * to increase jitter's weight since a higher deviation can result in poorer overall
 	 * quality.
+	 *
+	 * normdevrtt is the mean round trip time in seconds. The G.107's delay-impairment
+	 * model is based on one-way so we need to cut it in half before converting to
+	 * milliseconds.
+	 *
+	 * normdev_rxjitter and stdev_rxjitter are also in seconds and are converted to
+	 * milliseconds to match.
 	 */
-	double effective_latency = (normdevrtt * 1000)
-		+ ((normdev_rxjitter * 2) * (stdev_rxjitter / 3))
+	double effective_latency = ((normdevrtt / 2) * 1000)
+		+ ((normdev_rxjitter * 1000 * 2) * (stdev_rxjitter * 1000 / 3))
 		+ 10;
 
 	/*
@@ -6262,7 +6588,7 @@ static void update_reported_mes_stats(struct ast_rtp *rtp)
 {
 	double mes = calc_media_experience_score(rtp->owner,
 		rtp->rtcp->normdevrtt,
-		rtp->rtcp->reported_jitter,
+		rtp->rtcp->reported_normdev_jitter,
 		rtp->rtcp->reported_stdev_jitter,
 		rtp->rtcp->reported_normdev_lost);
 
@@ -6283,7 +6609,7 @@ static void update_reported_mes_stats(struct ast_rtp *rtp)
 	ast_debug_rtcp(2, "%s: rtt: %.9f j: %.9f sjh: %.9f lost: %.9f mes: %4.1f\n",
 		ast_rtp_instance_get_channel_id(rtp->owner),
 		rtp->rtcp->normdevrtt,
-				rtp->rtcp->reported_jitter,
+				rtp->rtcp->reported_normdev_jitter,
 				rtp->rtcp->reported_stdev_jitter,
 				rtp->rtcp->reported_normdev_lost, mes);
 }
@@ -6297,7 +6623,7 @@ static void update_local_mes_stats(struct ast_rtp *rtp)
 {
 	rtp->rxmes = calc_media_experience_score(rtp->owner,
 		rtp->rtcp->normdevrtt,
-		rtp->rxjitter,
+		rtp->rtcp->normdev_rxjitter,
 		rtp->rtcp->stdev_rxjitter,
 		rtp->rtcp->normdev_rxlost);
 
@@ -6317,7 +6643,7 @@ static void update_local_mes_stats(struct ast_rtp *rtp)
 	ast_debug_rtcp(2, "   %s: rtt: %.9f j: %.9f sjh: %.9f lost: %.9f mes: %4.1f\n",
 		ast_rtp_instance_get_channel_id(rtp->owner),
 		rtp->rtcp->normdevrtt,
-				rtp->rxjitter,
+				rtp->rtcp->normdev_rxjitter,
 				rtp->rtcp->stdev_rxjitter,
 				rtp->rtcp->normdev_rxlost, rtp->rxmes);
 }
@@ -6508,6 +6834,43 @@ static int ast_rtp_rtcp_handle_nack(struct ast_rtp_instance *instance, unsigned 
 		ast_debug_rtcp(2, "(%p) RTCP send buffer on RTP instance is now at maximum of %zu\n",
 			instance, ast_data_buffer_max(rtp->send_buffer));
 	}
+
+	return res;
+}
+
+/*
+ * Handle NACK while releasing the transport lock, while keeping the child
+ * instance lock precondition required by ast_rtp_rtcp_handle_nack().
+ */
+static int ast_rtp_rtcp_handle_nack_locking(
+	struct ast_rtp_instance *instance,
+	struct ast_rtp_instance *transport,
+	unsigned int *nackdata,
+	unsigned int position,
+	unsigned int length)
+{
+	int res;
+
+	if (!transport || transport == instance) {
+		return ast_rtp_rtcp_handle_nack(instance, nackdata, position, length);
+	}
+
+	ao2_ref(instance, +1);
+	ao2_ref(transport, +1);
+
+	/* Release child then parent; reacquire parent then child. */
+	ao2_unlock(instance);
+	ao2_unlock(transport);
+	ao2_lock(instance);
+
+	res = ast_rtp_rtcp_handle_nack(instance, nackdata, position, length);
+
+	ao2_unlock(instance);
+	ao2_lock(transport);
+	ao2_lock(instance);
+
+	ao2_ref(transport, -1);
+	ao2_ref(instance, -1);
 
 	return res;
 }
@@ -6970,7 +7333,9 @@ static struct ast_frame *ast_rtcp_interpret(struct ast_rtp_instance *instance, s
 					ast_verbose("Received generic RTCP NACK message\n");
 				}
 
-				ast_rtp_rtcp_handle_nack(instance, rtcpheader, position, length);
+				ast_rtp_rtcp_handle_nack_locking(instance,
+					child ? transport : NULL, rtcpheader, position, length);
+
 				break;
 			default:
 				break;
@@ -7142,8 +7507,8 @@ static int bridge_p2p_rtp_write(struct ast_rtp_instance *instance,
 	}
 
 	/* Otherwise adjust bridged payload to match */
-	bridged_payload = ast_rtp_codecs_payload_code_tx(ast_rtp_instance_get_codecs(instance1),
-		payload_type->asterisk_format, payload_type->format, payload_type->rtp_code);
+	bridged_payload = ast_rtp_codecs_payload_code_tx_sample_rate(ast_rtp_instance_get_codecs(instance1),
+		payload_type->asterisk_format, payload_type->format, payload_type->rtp_code, payload_type->sample_rate);
 
 	/* If no codec could be matched between instance and instance1, then somehow things were made incompatible while we were still bridged.  Bail. */
 	if (bridged_payload < 0) {
@@ -8382,7 +8747,16 @@ static struct ast_frame *ast_rtp_read(struct ast_rtp_instance *instance, int rtc
 
 	/* If symmetric RTP is enabled see if the remote side is not what we expected and change where we are sending audio */
 	if (ast_rtp_instance_get_prop(instance, AST_RTP_PROPERTY_NAT)) {
-		if (ast_sockaddr_cmp(&remote_address, &addr)) {
+		struct ast_sockaddr target_address;
+
+		/*
+		 * Only change where we are sending RTP when symmetric RTP is enabled if the remote
+		 * side has explicitly requested we send media to them. After the instance was stopped
+		 * for a remote hold there is no such request, so the remote's own RTP must not start
+		 * us sending to it.
+		 */
+		ast_rtp_instance_get_requested_target_address(instance, &target_address);
+		if (!ast_sockaddr_isnull(&target_address) && ast_sockaddr_cmp(&remote_address, &addr)) {
 			/* do not update the originally given address, but only the remote */
 			ast_rtp_instance_set_incoming_source_address(instance, &addr);
 			ast_sockaddr_copy(&remote_address, &addr);
@@ -8831,12 +9205,7 @@ static void ast_rtp_prop_set(struct ast_rtp_instance *instance, enum ast_rtp_pro
 				 * switching from MUX. Either way, we won't have
 				 * a socket set up, and we need to set it up
 				 */
-				if ((rtp->rtcp->s =
-				     create_new_socket("RTCP",
-						       ast_sockaddr_is_ipv4(&rtp->rtcp->us) ?
-						       AF_INET :
-						       ast_sockaddr_is_ipv6(&rtp->rtcp->us) ?
-						       AF_INET6 : -1)) < 0) {
+				if ((rtp->rtcp->s = create_new_socket("RTCP", &rtp->rtcp->us)) < 0) {
 					ast_debug_rtcp(1, "(%p) RTCP failed to create a new socket\n", instance);
 					ast_free(rtp->rtcp->local_addr_str);
 					ast_free(rtp->rtcp);
@@ -9068,7 +9437,6 @@ static int rtp_red_init(struct ast_rtp_instance *instance, int buffer_time, int 
 	rtp->red->t140red = rtp->red->t140;
 	rtp->red->t140red.data.ptr = &rtp->red->t140red_data;
 
-	rtp->red->ti = buffer_time;
 	rtp->red->num_gen = generations;
 	rtp->red->hdrlen = generations * 4 + 1;
 
@@ -9078,12 +9446,18 @@ static int rtp_red_init(struct ast_rtp_instance *instance, int buffer_time, int 
 		rtp->red->t140red_data[x*4] = rtp->red->pt[x];
 	}
 	rtp->red->t140red_data[x*4] = rtp->red->pt[x] = payloads[x]; /* primary pt */
-	rtp->red->schedid = ast_sched_add(rtp->sched, generations, red_write, instance);
+	rtp->red->schedid = ast_sched_add(rtp->sched, buffer_time, red_write, instance);
 
 	return 0;
 }
 
-/*! \pre instance is locked */
+/*! \pre instance is locked
+ *
+ * \warning This code was written many years ago and it's unclear why we actually
+ * buffer OUTGOING T.140 text frames until a command is encountered but we do.
+ *
+ * This may change in the future.
+ */
 static int rtp_red_buffer(struct ast_rtp_instance *instance, struct ast_frame *frame)
 {
 	struct ast_rtp *rtp = ast_rtp_instance_get_data(instance);
@@ -9094,6 +9468,8 @@ static int rtp_red_buffer(struct ast_rtp_instance *instance, struct ast_frame *f
 	}
 
 	if (frame->datalen > 0) {
+		int space_available = 0;
+
 		if (red->t140.datalen > 0) {
 			const unsigned char *primary = red->buf_data;
 
@@ -9108,6 +9484,31 @@ static int rtp_red_buffer(struct ast_rtp_instance *instance, struct ast_frame *f
 					ast_rtp_write(instance, &rtp->red->t140);
 				}
 			}
+		}
+
+		/*
+		 * RED generation payload sizes are limited to 255 (UCHAR_MAX) bytes by virtue of
+		 * red->len being an array of usigned chars.  If adding the current frame will
+		 * exceed that, we're going to flush the saved frame then try again. If the new
+		 * frame fits, great otherwise we're going to toss it.  Without understanding
+		 * the purpose of the buffering, that's all we can do now.
+		 */
+		space_available = UCHAR_MAX - red->t140.datalen;
+
+		if (frame->datalen > space_available) {
+			ast_rtp_write(instance, &rtp->red->t140);
+			/*
+			 * ast_rtp_write() calls red_t140_to_red() which resets red->t140.datalen
+			 * back to 0 so we now have UCHAR_MAX space available.
+			 */
+			space_available = UCHAR_MAX;
+		}
+
+		if (frame->datalen > space_available) {
+			ast_log(LOG_WARNING, "%s: T.140 frame of %d bytes exceeds max of %u. Discarding.\n",
+				ast_rtp_instance_get_channel_id(instance),
+				frame->datalen, UCHAR_MAX);
+			return -1;
 		}
 
 		memcpy(&red->buf_data[red->t140.datalen], frame->data.ptr, frame->datalen);
@@ -9200,7 +9601,7 @@ static int ast_rtp_get_stat(struct ast_rtp_instance *instance, struct ast_rtp_in
 	AST_RTP_STAT_SET(AST_RTP_INSTANCE_STAT_LOCAL_MAXMES, AST_RTP_INSTANCE_STAT_COMBINED_MES, stats->local_maxmes, rtp->rtcp->maxrxmes);
 	AST_RTP_STAT_SET(AST_RTP_INSTANCE_STAT_LOCAL_MINMES, AST_RTP_INSTANCE_STAT_COMBINED_MES, stats->local_minmes, rtp->rtcp->minrxmes);
 	AST_RTP_STAT_SET(AST_RTP_INSTANCE_STAT_LOCAL_NORMDEVMES, AST_RTP_INSTANCE_STAT_COMBINED_MES, stats->local_normdevmes, rtp->rtcp->normdev_rxmes);
-	AST_RTP_STAT_SET(AST_RTP_INSTANCE_STAT_LOCAL_STDEVMES, AST_RTP_INSTANCE_STAT_COMBINED_MES, stats->local_stdevmes, rtp->rtcp->stdev_rxjitter);
+	AST_RTP_STAT_SET(AST_RTP_INSTANCE_STAT_LOCAL_STDEVMES, AST_RTP_INSTANCE_STAT_COMBINED_MES, stats->local_stdevmes, rtp->rtcp->stdev_rxmes);
 	AST_RTP_STAT_TERMINATOR(AST_RTP_INSTANCE_STAT_COMBINED_MES);
 
 
@@ -9505,67 +9906,87 @@ static int ast_rtp_bundle(struct ast_rtp_instance *child, struct ast_rtp_instanc
 #ifdef HAVE_PJPROJECT
 static void stunaddr_resolve_callback(const struct ast_dns_query *query)
 {
-	const int lowest_ttl = ast_dns_result_get_lowest_ttl(ast_dns_query_get_result(query));
 	const char *stunaddr_name = ast_dns_query_get_name(query);
-	const char *stunaddr_resolved_str;
 
-	if (!store_stunaddr_resolved(query)) {
-		ast_log(LOG_WARNING, "Failed to resolve stunaddr '%s'. Cancelling recurring resolution.\n", stunaddr_name);
-		return;
-	}
-
-	if (DEBUG_ATLEAST(2)) {
-		ast_rwlock_rdlock(&stunaddr_lock);
-		stunaddr_resolved_str = ast_inet_ntoa(stunaddr.sin_addr);
-		ast_rwlock_unlock(&stunaddr_lock);
-
-		ast_debug_stun(2, "Resolved stunaddr '%s' to '%s'. Lowest TTL = %d.\n",
-			stunaddr_name,
-			stunaddr_resolved_str,
-			lowest_ttl);
-	}
-
-	if (!lowest_ttl) {
-		ast_log(LOG_WARNING, "Resolution for stunaddr '%s' returned TTL = 0. Recurring resolution was cancelled.\n", ast_dns_query_get_name(query));
-	}
+	/* Call store_stunaddr_resolved with locking enabled. */
+	store_stunaddr_resolved(stunaddr_name, ast_dns_query_get_result(query), 1);
 }
 
-static int store_stunaddr_resolved(const struct ast_dns_query *query)
+static int store_stunaddr_resolved(const char *name, const struct ast_dns_result *result, int lock)
 {
-	const struct ast_dns_result *result = ast_dns_query_get_result(query);
 	const struct ast_dns_record *record;
+	struct ast_dns_query_recurring *last_resolver = stunaddr_resolver;
+	/*
+	 * According to https://datatracker.ietf.org/doc/html/rfc2181#section-5.2,
+	 * It is an error if the TTLs in an RRset differ but if they do, we should
+	 * use the lowest one.
+	 */
+	const int ttl = ast_dns_result_get_lowest_ttl(result);
 
 	for (record = ast_dns_result_get_records(result); record; record = ast_dns_record_get_next(record)) {
 		const size_t data_size = ast_dns_record_get_data_size(record);
 		const unsigned char *data = (unsigned char *)ast_dns_record_get_data(record);
 		const int rr_type = ast_dns_record_get_rr_type(record);
 
+		ast_debug_stun(2, "Record rr_type '%u' ttl: %d  data_size '%zu' from DNS query for stunaddr '%s'\n",
+			 rr_type, ttl, data_size, name);
+
 		if (rr_type == ns_t_a && data_size == 4) {
-			ast_rwlock_wrlock(&stunaddr_lock);
+			if (lock) {
+				ast_rwlock_wrlock(&stunaddr_lock);
+			}
 			memcpy(&stunaddr.sin_addr, data, data_size);
 			stunaddr.sin_family = AF_INET;
-			ast_rwlock_unlock(&stunaddr_lock);
+			stunaddr_ttl = ttl;
+			ast_debug_stun(2, "Resolved stunaddr '%s' to '%s'. TTL = %d.\n", name,
+				ast_inet_ntoa(stunaddr.sin_addr), stunaddr_ttl);
+			if (stunaddr_ttl == 0) {
+				ast_log(LOG_WARNING, "Resolution for stunaddr '%s' returned TTL = 0.  Recurring resolution disabled.\n", name);
+				ao2_cleanup(stunaddr_resolver);
+				stunaddr_resolver = NULL;
+			}
+			if (lock) {
+				ast_rwlock_unlock(&stunaddr_lock);
+			}
 
 			return 1;
 		} else {
-			ast_debug_stun(3, "Unrecognized rr_type '%u' or data_size '%zu' from DNS query for stunaddr '%s'\n",
-										 rr_type, data_size, ast_dns_query_get_name(query));
+			ast_debug_stun(2, "Unrecognized rr_type '%u' or data_size '%zu' from DNS query for stunaddr '%s'\n",
+				 rr_type, data_size, name);
 			continue;
 		}
 	}
+
+	ao2_cleanup(stunaddr_resolver);
+	stunaddr_resolver = NULL;
+	stunaddr_ttl = 0;
+
+	if (stunaddr.sin_addr.s_addr) {
+		ast_log(LOG_WARNING, "Lookup of stunaddr '%s' failed.%s STUN continuing with server %s:%d\n",
+			name, last_resolver ? " Periodic resolution cancelled." : "",
+			ast_inet_ntoa(stunaddr.sin_addr), htons(stunaddr.sin_port));
+	} else {
+		ast_log(LOG_WARNING, "Lookup of stunaddr '%s' failed. STUN disabled.\n", name);
+	}
+
 	return 0;
 }
 
 static void clean_stunaddr(void) {
+	ast_rwlock_wrlock(&stunaddr_lock);
+	ast_debug_stun(2, "Cleanup\n");
 	if (stunaddr_resolver) {
+		ast_debug_stun(2, "Cancelling recurring resolution for '%s'\n", stun_hostname);
 		if (ast_dns_resolve_recurring_cancel(stunaddr_resolver)) {
 			ast_log(LOG_ERROR, "Failed to cancel recurring DNS resolution of previous stunaddr.\n");
 		}
 		ao2_ref(stunaddr_resolver, -1);
 		stunaddr_resolver = NULL;
 	}
-	ast_rwlock_wrlock(&stunaddr_lock);
 	memset(&stunaddr, 0, sizeof(stunaddr));
+	stunaddr_ttl = 0;
+	ast_free(stun_hostname);
+	stun_hostname = NULL;
 	ast_rwlock_unlock(&stunaddr_lock);
 }
 #endif
@@ -9669,6 +10090,8 @@ static char *handle_cli_rtp_settings(struct ast_cli_entry *e, int cmd, struct as
 {
 #ifdef HAVE_PJPROJECT
 	struct sockaddr_in stunaddr_copy;
+	const char *stun_hostname_copy = NULL;
+	int stunaddr_ttl_copy = 0;
 #endif
 	switch (cmd) {
 	case CLI_INIT:
@@ -9705,8 +10128,26 @@ static char *handle_cli_rtp_settings(struct ast_cli_entry *e, int cmd, struct as
 
 	ast_rwlock_rdlock(&stunaddr_lock);
 	memcpy(&stunaddr_copy, &stunaddr, sizeof(stunaddr));
+	stun_hostname_copy = ast_strdupa(S_OR(stun_hostname, ""));
+	stunaddr_ttl_copy = stunaddr_ttl;
 	ast_rwlock_unlock(&stunaddr_lock);
-	ast_cli(a->fd, "  STUN address:    %s:%d\n", ast_inet_ntoa(stunaddr_copy.sin_addr), htons(stunaddr_copy.sin_port));
+
+	ast_cli(a->fd, "  STUN:            %s\n", stunaddr_copy.sin_addr.s_addr ? "enbabled" : "disabled");
+	if (ast_strlen_zero(stun_hostname_copy)) {
+		ast_cli(a->fd, "   Address:        %s:%d\n", ast_inet_ntoa(stunaddr_copy.sin_addr),
+			htons(stunaddr_copy.sin_port));
+	} else {
+		ast_cli(a->fd, "   Hostname:       %s:%d\n", stun_hostname_copy, htons(stunaddr_copy.sin_port));
+		ast_cli(a->fd, "   Resolved Addr:  %s:%d%s\n", ast_inet_ntoa(stunaddr_copy.sin_addr),
+			htons(stunaddr_copy.sin_port),
+			stunaddr_copy.sin_addr.s_addr ? stunaddr_resolver ? "" : " (possibly stale)" : " (lookup failed)");
+		ast_cli(a->fd, "   Last TTL:       %d  (periodic resolution %s)\n", stunaddr_ttl_copy,
+			stunaddr_resolver ? "enabled" : "disabled");
+		ast_cli(a->fd, "   Reresove TTL 0: %s\n", AST_CLI_YESNO(stunaddr_reresolve_ttl_0));
+	}
+	if (stun_acl) {
+		ast_acl_output(a->fd, stun_acl, "   ");
+	}
 #endif
 	return CLI_SUCCESS;
 }
@@ -9903,6 +10344,55 @@ static char *handle_cli_rtp_drop_incoming_packets(struct ast_cli_entry *e, int c
 }
 #endif
 
+#ifdef HAVE_PJPROJECT
+static char *handle_cli_rtp_refresh_stun(struct ast_cli_entry *e, int cmd, struct ast_cli_args *a)
+{
+	switch (cmd) {
+	case CLI_INIT:
+		e->command = "rtp resolve stun hostname";
+		e->usage =
+			"Usage: rtp resolve stun hostname\n"
+			"       Force a resolution of the STUN hostname (if set).\n";
+		return NULL;
+	case CLI_GENERATE:
+		return NULL;
+	}
+
+	if (a->argc != e->args) {
+		return CLI_SHOWUSAGE;
+	}
+
+	ast_rwlock_wrlock(&stunaddr_lock);
+	if (ast_strlen_zero(stun_hostname)) {
+		if (stunaddr.sin_addr.s_addr) {
+			ast_cli(a->fd, "RTP STUN server specified as IP address '%s'. Resolution not required./n",
+				ast_inet_ntoa(stunaddr.sin_addr));
+		} else {
+			ast_cli(a->fd, "RTP STUN disabled./n");
+		}
+	} else {
+		if (stunaddr_resolver) {
+			ast_debug_stun(2, "Cancelling recurring resolution for '%s'\n", stun_hostname);
+			if (ast_dns_resolve_recurring_cancel(stunaddr_resolver)) {
+				ast_log(LOG_ERROR, "Failed to cancel recurring DNS resolution of previous stunaddr.\n");
+			}
+			ao2_ref(stunaddr_resolver, -1);
+			stunaddr_resolver = NULL;
+		}
+		stunaddr_resolver = ast_dns_resolve_recurring(stun_hostname, T_A, C_IN, &stunaddr_resolve_callback, NULL);
+		if (!stunaddr_resolver) {
+			ast_cli(a->fd, "Failed to setup recurring DNS resolution of stunaddr '%s'",
+				stun_hostname);
+		} else {
+			ast_cli(a->fd, "Triggered background stun hostname resolution for '%s'.  Run 'rtp show settings' to check results.\n", stun_hostname);
+		}
+	}
+	ast_rwlock_unlock(&stunaddr_lock);
+
+	return CLI_SUCCESS;
+}
+#endif
+
 static struct ast_cli_entry cli_rtp[] = {
 	AST_CLI_DEFINE(handle_cli_rtp_set_debug,  "Enable/Disable RTP debugging"),
 	AST_CLI_DEFINE(handle_cli_rtp_settings,   "Display RTP settings"),
@@ -9910,6 +10400,9 @@ static struct ast_cli_entry cli_rtp[] = {
 	AST_CLI_DEFINE(handle_cli_rtcp_set_stats, "Enable/Disable RTCP stats"),
 #ifdef AST_DEVMODE
 	AST_CLI_DEFINE(handle_cli_rtp_drop_incoming_packets, "Drop RTP incoming packets"),
+#endif
+#ifdef HAVE_PJPROJECT
+	AST_CLI_DEFINE(handle_cli_rtp_refresh_stun, "Force a resolution of the STUN hostname"),
 #endif
 };
 
@@ -10032,6 +10525,9 @@ static int rtp_reload(int reload, int by_external_config)
 	if ((s = ast_variable_retrieve(cfg, "general", "stun_software_attribute"))) {
 		stun_software_attribute = ast_true(s);
 	}
+	if ((s = ast_variable_retrieve(cfg, "general", "stunaddr_reresolve_ttl_0"))) {
+		stunaddr_reresolve_ttl_0 = ast_true(s);
+	}
 	if ((s = ast_variable_retrieve(cfg, "general", "stunaddr"))) {
 		char *hostport, *host, *port;
 		unsigned int port_parsed = STANDARD_STUN_PORT;
@@ -10047,19 +10543,41 @@ static int rtp_reload(int reload, int by_external_config)
 			}
 			ast_rwlock_wrlock(&stunaddr_lock);
 			ast_sockaddr_to_sin(&stunaddr_parsed, &stunaddr);
+			/* Set stunaddr_ttl = -1 to indicate no resolution required in the future */
+			stunaddr_ttl = -1;
 			ast_rwlock_unlock(&stunaddr_lock);
 		} else if (ast_sockaddr_split_hostport(hostport, &host, &port, 0)) {
 			if (port) {
 				ast_parse_arg(port, PARSE_UINT32|PARSE_IN_RANGE, &port_parsed, 1, 65535);
 			}
-			stunaddr.sin_port = htons(port_parsed);
 
-			stunaddr_resolver = ast_dns_resolve_recurring(host, T_A, C_IN,
-				&stunaddr_resolve_callback, NULL);
-			if (!stunaddr_resolver) {
-				ast_log(LOG_ERROR, "Failed to setup recurring DNS resolution of stunaddr '%s'",
-					host);
+			ast_rwlock_wrlock(&stunaddr_lock);
+
+			stunaddr.sin_port = htons(port_parsed);
+			ast_free(stun_hostname);
+			stun_hostname = ast_strdup(host);
+			if (!stun_hostname) {
+				ast_log(LOG_ERROR, "Failed to set stun_hostname from '%s'", host);
+			} else {
+				stunaddr_resolver = ast_dns_resolve_recurring(host, T_A, C_IN,
+					&stunaddr_resolve_callback, NULL);
+				if (!stunaddr_resolver) {
+					ast_log(LOG_ERROR, "Failed to setup recurring DNS resolution of stunaddr '%s'",
+						host);
+				} else {
+					ast_debug_stun(2, "Attemping to start recurring stun hostname resolution for '%s'\n", stun_hostname);
+				}
+				/*
+				 * Set stunaddr_ttl = 0 to indicate resolution is required.
+				 * If a later query returns a positive ttl, great.  We'll use the results
+				 * of the last query until it expires.  If it returns 0, we'll resolve
+				 * every time we need it.
+				 */
+				stunaddr_ttl = 0;
 			}
+			ast_rwlock_unlock(&stunaddr_lock);
+
+
 		} else {
 			ast_log(LOG_ERROR, "Failed to parse stunaddr '%s'", hostport);
 		}
@@ -10097,7 +10615,7 @@ static int rtp_reload(int reload, int by_external_config)
 			continue;
 		}
 
-		sep = strchr(var->value,',');
+		sep = strchr((char *)var->value,',');
 		if (sep) {
 			*sep = '\0';
 			sep++;

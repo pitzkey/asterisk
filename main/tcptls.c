@@ -82,7 +82,11 @@ static void session_instance_destructor(void *obj)
 }
 
 #ifdef DO_SSL
+#if (OPENSSL_VERSION_NUMBER >= 0x40000000L)
+static int check_tcptls_cert_name(const ASN1_STRING *cert_str, const char *hostname, const char *desc)
+#else
 static int check_tcptls_cert_name(ASN1_STRING *cert_str, const char *hostname, const char *desc)
+#endif
 {
 	unsigned char *str;
 	int ret;
@@ -130,48 +134,13 @@ static void write_openssl_error_to_log(void)
 }
 #endif
 
-/*! \brief
-* creates a FILE * from the fd passed by the accept thread.
-* This operation is potentially expensive (certificate verification),
-* so we do it in the child thread context.
-*
-* \note must decrement ref count before returning NULL on error
-*/
-static void *handle_tcptls_connection(void *data)
+struct ast_tcptls_session_instance *ast_tcptls_start_tls(struct ast_tcptls_session_instance *tcptls_session)
 {
-	struct ast_tcptls_session_instance *tcptls_session = data;
 #ifdef DO_SSL
 	SSL *ssl;
 #endif
 
-	/* TCP/TLS connections are associated with external protocols, and
-	 * should not be allowed to execute 'dangerous' functions. This may
-	 * need to be pushed down into the individual protocol handlers, but
-	 * this seems like a good general policy.
-	 */
-	if (ast_thread_inhibit_escalations()) {
-		ast_log(LOG_ERROR, "Failed to inhibit privilege escalations; killing connection from peer '%s'\n",
-			ast_sockaddr_stringify(&tcptls_session->remote_address));
-		ast_tcptls_close_session_file(tcptls_session);
-		ao2_ref(tcptls_session, -1);
-		return NULL;
-	}
-
-	/*
-	 * TCP/TLS connections are associated with external protocols which can
-	 * be considered to be user interfaces (even for SIP messages), and
-	 * will not handle channel media.  This may need to be pushed down into
-	 * the individual protocol handlers, but this seems like a good start.
-	 */
-	if (ast_thread_user_interface_set(1)) {
-		ast_log(LOG_ERROR, "Failed to set user interface status; killing connection from peer '%s'\n",
-			ast_sockaddr_stringify(&tcptls_session->remote_address));
-		ast_tcptls_close_session_file(tcptls_session);
-		ao2_ref(tcptls_session, -1);
-		return NULL;
-	}
-
-	if (tcptls_session->parent->tls_cfg) {
+	if (tcptls_session->parent->tls_cfg && tcptls_session->parent->tls_cfg->enabled) {
 #ifdef DO_SSL
 		if (ast_iostream_start_tls(&tcptls_session->stream, tcptls_session->parent->tls_cfg->ssl_ctx, tcptls_session->client) < 0) {
 			SSL *ssl = ast_iostream_get_ssl(tcptls_session->stream);
@@ -209,8 +178,13 @@ static void *handle_tcptls_connection(void *data)
 				return NULL;
 			}
 			if (!ast_test_flag(&tcptls_session->parent->tls_cfg->flags, AST_SSL_IGNORE_COMMON_NAME)) {
+#if (OPENSSL_VERSION_NUMBER >= 0x40000000L)
+				const ASN1_STRING *str;
+				const X509_NAME *name = X509_get_subject_name(peer);
+#else
 				ASN1_STRING *str;
 				X509_NAME *name = X509_get_subject_name(peer);
+#endif
 				STACK_OF(GENERAL_NAME) *alt_names;
 				int pos = -1;
 				int found = 0;
@@ -268,6 +242,59 @@ static void *handle_tcptls_connection(void *data)
 		ao2_ref(tcptls_session, -1);
 		return NULL;
 #endif /* DO_SSL */
+	}
+
+	return tcptls_session;
+}
+
+/*! \brief
+* creates a FILE * from the fd passed by the accept thread.
+* This operation is potentially expensive (certificate verification),
+* so we do it in the child thread context.
+*
+* \note must decrement ref count before returning NULL on error
+*/
+static void *handle_tcptls_connection(void *data)
+{
+	struct ast_tcptls_session_instance *tcptls_session = data;
+
+	/*
+	 * Inbound (server) TCP/TLS connections are associated with external
+	 * protocols and are treated as untrusted user interfaces: they should
+	 * not be allowed to execute 'dangerous' functions, and can be considered
+	 * to be user interfaces (even for SIP messages) which will not handle
+	 * channel media.  This may need to be pushed down into the individual
+	 * protocol handlers, but this seems like a good general policy.  Each
+	 * inbound connection runs on its own dedicated worker thread, so setting
+	 * these thread-local flags here is safe.
+	 *
+	 * Outbound (client) connections are initiated by Asterisk itself, are not
+	 * external user interfaces, and run synchronously on the caller's thread
+	 * (for example a channel/PBX thread performing an outbound WebSocket dial,
+	 * or ExternalIVR).  Setting these flags for them would permanently poison
+	 * that thread and make it refuse dangerous functions (STAT, SHELL, ...)
+	 * for the remainder of its life, so skip them for client connections.
+	 */
+	if (!tcptls_session->client) {
+		if (ast_thread_inhibit_escalations()) {
+			ast_log(LOG_ERROR, "Failed to inhibit privilege escalations; killing connection from peer '%s'\n",
+				ast_sockaddr_stringify(&tcptls_session->remote_address));
+			ast_tcptls_close_session_file(tcptls_session);
+			ao2_ref(tcptls_session, -1);
+			return NULL;
+		}
+
+		if (ast_thread_user_interface_set(1)) {
+			ast_log(LOG_ERROR, "Failed to set user interface status; killing connection from peer '%s'\n",
+				ast_sockaddr_stringify(&tcptls_session->remote_address));
+			ast_tcptls_close_session_file(tcptls_session);
+			ao2_ref(tcptls_session, -1);
+			return NULL;
+		}
+	}
+
+	if (ast_tcptls_start_tls(tcptls_session) == NULL) {
+		return NULL;
 	}
 
 	if (tcptls_session->parent->worker_fn) {
@@ -379,7 +406,8 @@ static void __ssl_setup_certs(struct ast_tls_config *cfg, const size_t cert_file
 }
 #endif
 
-static int __ssl_setup(struct ast_tls_config *cfg, int client)
+static int __ssl_setup(struct ast_tls_config *cfg, int client,
+	int suppress_progress_msgs)
 {
 #ifndef DO_SSL
 	if (cfg->enabled) {
@@ -410,7 +438,7 @@ static int __ssl_setup(struct ast_tls_config *cfg, int client)
 			cfg->ssl_ctx = SSL_CTX_new(SSLv2_client_method());
 		} else
 #endif
-#if !defined(OPENSSL_NO_SSL3_METHOD) && !(defined(OPENSSL_API_COMPAT) && (OPENSSL_API_COMPAT >= 0x10100000L))
+#if !defined(OPENSSL_NO_SSL3_METHOD) && !(defined(OPENSSL_API_COMPAT) && (OPENSSL_API_COMPAT >= 0x10100000L)) && (OPENSSL_VERSION_NUMBER < 0x40000000L)
 		if (ast_test_flag(&cfg->flags, AST_SSL_SSLV3_CLIENT)) {
 			ast_log(LOG_WARNING, "Usage of SSLv3 is discouraged due to known vulnerabilities. Please use 'tlsv1' or leave the TLS method unspecified!\n");
 			cfg->ssl_ctx = SSL_CTX_new(SSLv3_client_method());
@@ -534,7 +562,9 @@ static int __ssl_setup(struct ast_tls_config *cfg, int client)
 				if (SSL_CTX_set_tmp_dh(cfg->ssl_ctx, dh)) {
 					long options = SSL_OP_CIPHER_SERVER_PREFERENCE | SSL_OP_SINGLE_DH_USE | SSL_OP_SINGLE_ECDH_USE;
 					options = SSL_CTX_set_options(cfg->ssl_ctx, options);
-					ast_verb(2, "TLS/SSL DH initialized, PFS cipher-suites enabled\n");
+					if (!suppress_progress_msgs) {
+						ast_verb(2, "TLS/SSL DH initialized, PFS cipher-suites enabled\n");
+					}
 				}
 				DH_free(dh);
 			}
@@ -548,7 +578,9 @@ static int __ssl_setup(struct ast_tls_config *cfg, int client)
 	#endif
 	/* SSL_CTX_set_ecdh_auto(cfg->ssl_ctx, on); requires OpenSSL 1.0.2 which wraps: */
 	if (SSL_CTX_ctrl(cfg->ssl_ctx, SSL_CTRL_SET_ECDH_AUTO, 1, NULL)) {
-		ast_verb(2, "TLS/SSL ECDH initialized (automatic), faster PFS ciphers enabled\n");
+		if (!suppress_progress_msgs) {
+			ast_verb(2, "TLS/SSL ECDH initialized (automatic), faster PFS ciphers enabled\n");
+		}
 #if !defined(OPENSSL_NO_ECDH) && (OPENSSL_VERSION_NUMBER >= 0x10000000L) && (OPENSSL_VERSION_NUMBER < 0x10100000L)
 	} else {
 		/* enables AES-128 ciphers, to get AES-256 use NID_secp384r1 */
@@ -562,14 +594,21 @@ static int __ssl_setup(struct ast_tls_config *cfg, int client)
 #endif
 	}
 
-	ast_verb(2, "TLS/SSL certificate ok\n");	/* We should log which one that is ok. This message doesn't really make sense in production use */
+	if (!suppress_progress_msgs) {
+		ast_verb(2, "TLS/SSL certificate ok\n");	/* We should log which one that is ok. This message doesn't really make sense in production use */
+	}
 	return 1;
 #endif
 }
 
 int ast_ssl_setup(struct ast_tls_config *cfg)
 {
-	return __ssl_setup(cfg, 0);
+	return __ssl_setup(cfg, 0, 0);
+}
+
+int ast_ssl_setup_client(struct ast_tls_config *cfg)
+{
+	return __ssl_setup(cfg, 1, 1);
 }
 
 void ast_ssl_teardown(struct ast_tls_config *cfg)
@@ -653,8 +692,10 @@ struct ast_tcptls_session_instance *ast_tcptls_client_start_timeout(
 	}
 
 	if (socket_connect(desc->accept_fd, &desc->remote_address, timeout)) {
-		ast_log(LOG_WARNING, "Unable to connect %s to %s: %s\n", desc->name,
-				ast_sockaddr_stringify(&desc->remote_address), strerror(errno));
+		if (!desc->suppress_connection_msgs) {
+			ast_log(LOG_WARNING, "Unable to connect %s to %s: %s\n", desc->name,
+					ast_sockaddr_stringify(&desc->remote_address), strerror(errno));
+		}
 
 		ao2_ref(tcptls_session, -1);
 		return NULL;
@@ -663,8 +704,7 @@ struct ast_tcptls_session_instance *ast_tcptls_client_start_timeout(
 	ast_fd_clear_flags(desc->accept_fd, O_NONBLOCK);
 
 	if (desc->tls_cfg) {
-		desc->tls_cfg->enabled = 1;
-		__ssl_setup(desc->tls_cfg, 1);
+		__ssl_setup(desc->tls_cfg, 1, desc->suppress_connection_msgs);
 	}
 
 	return handle_tcptls_connection(tcptls_session);
@@ -740,6 +780,13 @@ struct ast_tcptls_session_instance *ast_tcptls_client_create(struct ast_tcptls_s
 
 	/* Set current info */
 	ast_sockaddr_copy(&desc->old_address, &desc->remote_address);
+
+	if (!ast_strlen_zero(desc->hostname)) {
+		if (ast_iostream_set_sni_hostname(tcptls_session->stream, desc->hostname) != 0) {
+			ast_log(LOG_WARNING, "Unable to set SNI hostname '%s' on connection '%s'\n",
+				desc->hostname, desc->name);
+		}
+	}
 
 	return tcptls_session;
 

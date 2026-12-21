@@ -83,10 +83,10 @@ static CURL *get_curl_instance(void)
 		return NULL;
 	}
 
-	curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1);
-	curl_easy_setopt(curl, CURLOPT_TIMEOUT, 180);
+	curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+	curl_easy_setopt(curl, CURLOPT_TIMEOUT, 180L);
 	curl_easy_setopt(curl, CURLOPT_USERAGENT, AST_CURL_USER_AGENT);
-	curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1);
+	curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
 	curl_easy_setopt(curl, CURLOPT_URL, server_uri);
 
 	return curl;
@@ -710,10 +710,24 @@ static void safe_bridge_destroy(struct ast_bridge *bridge)
 	ast_bridge_destroy(bridge, 0);
 }
 
+static int match_count(const char *str, const char *needle)
+{
+	int count = 0;
+
+	while ((str = strstr(str, needle))) {
+		str += strlen(needle);
+		count++;
+	}
+
+	return count;
+}
+
 AST_TEST_DEFINE(bridge_to_string)
 {
 	RAII_VAR(struct ast_bridge *, bridge1, NULL, safe_bridge_destroy);
 	RAII_VAR(struct ast_bridge *, bridge2, NULL, safe_bridge_destroy);
+	RAII_VAR(struct ast_bridge *, bridge3, NULL, safe_bridge_destroy);
+	struct prometheus_general_config *config;
 	struct ast_str *response;
 
 	switch (cmd) {
@@ -729,12 +743,23 @@ AST_TEST_DEFINE(bridge_to_string)
 		break;
 	}
 
+	config = config_alloc();
+	if (!config) {
+		return AST_TEST_NOT_RUN;
+	}
+	config->bridges_detail_metrics_enabled = 1;
+	prometheus_general_config_set(config);
+	ao2_ref(config, -1);
+
 	bridge1 = ast_bridge_basic_new();
 	ast_test_validate(test, bridge1 != NULL);
 
 	bridge2 = ast_bridge_base_new(AST_BRIDGE_CAPABILITY_HOLDING,
 		AST_BRIDGE_FLAG_INVISIBLE,
 		"test_res_prometheus", "test_bridge_invisible", NULL);
+
+	bridge3 = ast_bridge_basic_new();
+	ast_test_validate(test, bridge3 != NULL);
 
 	response = prometheus_scrape_to_string();
 	if (!response) {
@@ -744,6 +769,7 @@ AST_TEST_DEFINE(bridge_to_string)
 	ast_test_status_update(test, " -> Retrieved: %s\n", ast_str_buffer(response));
 	ast_test_validate(test, strstr(ast_str_buffer(response), "(null)") == NULL);
 	ast_test_validate(test, strstr(ast_str_buffer(response), "asterisk_bridges_channels_count{") != NULL);
+	ast_test_validate(test, match_count(ast_str_buffer(response), "# HELP asterisk_bridges_channels_count Number of channels in the bridge.") == 1);
 	ast_free(response);
 	return AST_TEST_PASS;
 }

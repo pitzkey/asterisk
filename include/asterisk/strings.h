@@ -416,7 +416,7 @@ void ast_copy_string(char *dst, const char *src, size_t size),
 	volatile char *sp = (char *)src;
 	while (*sp && sz) {
 		*dst++ = *sp++;
-		sz--;
+		sz -= 1;
 	}
 	if (__builtin_expect(!sz, 0))
 		dst--;
@@ -753,7 +753,10 @@ char * attribute_pure ast_str_buffer(const struct ast_str *buf),
 	 * being returned; eventually, it should become truly const
 	 * and only be modified via accessor functions
 	 */
-	return (char *) buf->__AST_STR_STR;
+	if (__builtin_expect(buf->__AST_STR_LEN > 0, 1)) {
+		return (char *) buf->__AST_STR_STR;
+	}
+	return (char *)"";
 }
 )
 

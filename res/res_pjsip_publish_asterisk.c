@@ -48,30 +48,54 @@
 		</description>
 		<configFile name="pjsip.conf">
 			<configObject name="asterisk-publication">
+				<since>
+					<version>13.0.0</version>
+				</since>
 				<synopsis>The configuration for inbound Asterisk event publication</synopsis>
 				<description><para>
 					Publish is <emphasis>COMPLETELY</emphasis> separate from the rest of
 					<literal>pjsip.conf</literal>.
 				</para></description>
 				<configOption name="devicestate_publish">
+					<since>
+						<version>13.0.0</version>
+					</since>
 					<synopsis>Optional name of a publish item that can be used to publish a request for full device state information.</synopsis>
 				</configOption>
 				<configOption name="mailboxstate_publish">
+					<since>
+						<version>13.0.0</version>
+					</since>
 					<synopsis>Optional name of a publish item that can be used to publish a request for full mailbox state information.</synopsis>
 				</configOption>
 				<configOption name="device_state" default="no">
+					<since>
+						<version>13.0.0</version>
+					</since>
 					<synopsis>Whether we should permit incoming device state events.</synopsis>
 				</configOption>
 				<configOption name="device_state_filter">
+					<since>
+						<version>13.0.0</version>
+					</since>
 					<synopsis>Optional regular expression used to filter what devices we accept events for.</synopsis>
 				</configOption>
 				<configOption name="mailbox_state" default="no">
+					<since>
+						<version>13.0.0</version>
+					</since>
 					<synopsis>Whether we should permit incoming mailbox state events.</synopsis>
 				</configOption>
 				<configOption name="mailbox_state_filter">
+					<since>
+						<version>13.0.0</version>
+					</since>
 					<synopsis>Optional regular expression used to filter what mailboxes we accept events for.</synopsis>
 				</configOption>
 				<configOption name="type">
+					<since>
+						<version>13.0.0</version>
+					</since>
 					<synopsis>Must be of type 'asterisk-publication'.</synopsis>
 				</configOption>
 			</configObject>
@@ -936,5 +960,5 @@ AST_MODULE_INFO(ASTERISK_GPL_KEY, AST_MODFLAG_LOAD_ORDER, "PJSIP Asterisk Event 
 	.reload = reload_module,
 	.unload = unload_module,
 	.load_pri = AST_MODPRI_CHANNEL_DEPEND + 5,
-	.requires = "res_pjsip,res_pjsip_outbound_publish,res_pjsip_pubsub",
+	.requires = "res_pjsip,res_pjsip_session,res_pjsip_outbound_publish,res_pjsip_pubsub",
 );

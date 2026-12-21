@@ -45,6 +45,7 @@
 #include <regex.h>
 #include <pwd.h>
 #include <grp.h>
+#include <fnmatch.h>
 
 #include "asterisk/cli.h"
 #include "asterisk/linkedlists.h"
@@ -114,6 +115,8 @@ static AST_VECTOR(, struct ast_cli_entry *) shutdown_commands;
 
 /*! \brief Initial buffer size for resulting strings in ast_cli() */
 #define AST_CLI_INITLEN   256
+
+#define MAX_REGEX_ERROR_LEN 128
 
 void ast_cli(int fd, const char *fmt, ...)
 {
@@ -453,7 +456,7 @@ static char *handle_debug_or_trace(int handler, struct ast_cli_entry *e, int cmd
 	int atleast = 0;
 	struct module_level *ml;
 	struct module_level_list *modules;
-	unsigned int module_option;
+	uint64_t module_option;
 	int *core_option;
 	const char *handler_name;
 
@@ -509,7 +512,7 @@ static char *handle_debug_or_trace(int handler, struct ast_cli_entry *e, int cmd
 				}
 				AST_RWLIST_REMOVE(modules, ml, entry);
 				if (AST_RWLIST_EMPTY(modules)) {
-					ast_clear_flag(&ast_options, module_option);
+					ast_clear_flag64(&ast_options, module_option);
 				}
 				AST_RWLIST_UNLOCK(modules);
 				ast_cli(a->fd, "Core %s was %u and has been set to 0 for '%s'.\n", handler_name,
@@ -537,7 +540,7 @@ static char *handle_debug_or_trace(int handler, struct ast_cli_entry *e, int cmd
 				strcpy(ml->module, mod);
 				AST_RWLIST_INSERT_TAIL(modules, ml, entry);
 			}
-			ast_set_flag(&ast_options, module_option);
+			ast_set_flag64(&ast_options, module_option);
 
 			ast_cli(a->fd, "Core %s was %d and has been set to %u for '%s'.\n", handler_name,
 				oldval, ml->level, ml->module);
@@ -555,7 +558,7 @@ static char *handle_debug_or_trace(int handler, struct ast_cli_entry *e, int cmd
 		while ((ml = AST_RWLIST_REMOVE_HEAD(modules, entry))) {
 			ast_free(ml);
 		}
-		ast_clear_flag(&ast_options, AST_OPT_FLAG_DEBUG_MODULE);
+		ast_clear_flag64(&ast_options, AST_OPT_FLAG_DEBUG_MODULE);
 		AST_RWLIST_UNLOCK(modules);
 	}
 	oldval = *core_option;
@@ -807,30 +810,35 @@ static char *handle_logger_mute(struct ast_cli_entry *e, int cmd, struct ast_cli
 
 static char *handle_refresh(struct ast_cli_entry *e, int cmd, struct ast_cli_args *a)
 {
+	static const char * const completions[] = { "recursively", NULL };
+	int res;
 	/* "module refresh <mod>" */
 	switch (cmd) {
 	case CLI_INIT:
 		e->command = "module refresh";
 		e->usage =
-			"Usage: module refresh <module name>\n"
-			"       Unloads and loads the specified module into Asterisk.\n";
+			"Usage: module refresh <module name> [recursively]\n"
+			"       Unloads and loads the specified module into Asterisk.\n"
+			"       'recursively' will attempt to unload any modules with\n"
+			"       dependencies on this module for you and load them again\n"
+			"       afterwards.\n";
 		return NULL;
 
 	case CLI_GENERATE:
-		if (a->pos != e->args) {
-			return NULL;
+		if (a->pos == e->args) {
+			return ast_module_helper(a->line, a->word, a->pos, a->n, a->pos, AST_MODULE_HELPER_UNLOAD);
+		} else if (a->pos == e->args + 1) {
+			return ast_cli_complete(a->word, completions, a->n);
 		}
-		return ast_module_helper(a->line, a->word, a->pos, a->n, a->pos, AST_MODULE_HELPER_UNLOAD);
+		return NULL;
 	}
-	if (a->argc != e->args + 1) {
+	if (a->argc < 3 || a->argc > 4) {
 		return CLI_SHOWUSAGE;
 	}
-	if (ast_unload_resource(a->argv[e->args], AST_FORCE_SOFT)) {
-		ast_cli(a->fd, "Unable to unload resource %s\n", a->argv[e->args]);
-		return CLI_FAILURE;
-	}
-	if (ast_load_resource(a->argv[e->args])) {
-		ast_cli(a->fd, "Unable to load module %s\n", a->argv[e->args]);
+
+	res = ast_refresh_resource(a->argv[e->args], AST_FORCE_SOFT, a->argc == 4 && !strcasecmp(a->argv[3], "recursively"));
+	if (res) {
+		ast_cli(a->fd, "Unable to %s resource %s\n", res > 0 ? "unload" : "load", a->argv[e->args]);
 		return CLI_FAILURE;
 	}
 	ast_cli(a->fd, "Unloaded and loaded %s\n", a->argv[e->args]);
@@ -1118,9 +1126,7 @@ static char *handle_chanlist(struct ast_cli_entry *e, int cmd, struct ast_cli_ar
 			"       'concise' is specified, the format is abridged and in a more easily\n"
 			"       machine parsable format. If 'verbose' is specified, the output includes\n"
 			"       more and longer fields. If 'count' is specified only the channel and call\n"
-			"       count is output.\n"
-			"	The 'concise' option is deprecated and will be removed from future versions\n"
-			"	of Asterisk.\n";
+			"       count is output.\n";
 		return NULL;
 
 	case CLI_GENERATE:
@@ -1224,57 +1230,162 @@ static char *handle_chanlist(struct ast_cli_entry *e, int cmd, struct ast_cli_ar
 #undef VERBOSE_FORMAT_STRING2
 }
 
+static int channel_match_by_regex(const char *channel_name, const void *data)
+{
+	return regexec(data, channel_name, 0, NULL, 0);
+}
+
+static int channel_match_by_glob(const char *channel_name, const void *pattern)
+{
+#if defined(HAVE_FNM_CASEFOLD)
+	return fnmatch(pattern, channel_name, FNM_NOESCAPE | FNM_PATHNAME | FNM_CASEFOLD);
+#else
+	char *lower_channel_name = ast_str_to_lower(ast_strdup(channel_name));
+	if (lower_channel_name) {
+		int res = fnmatch(pattern, lower_channel_name, FNM_NOESCAPE | FNM_PATHNAME);
+		ast_free(lower_channel_name);
+		return res;
+	}
+	return FNM_NOMATCH;
+#endif
+}
+
+static int channel_hangup_matches(
+	struct ast_cli_args *a,
+	int (*matchfn)(const char *, const void *),
+	const void *data)
+{
+	struct ao2_container *cached_channels;
+	struct ao2_iterator iter;
+	struct ast_channel_snapshot *snapshot;
+	struct ast_channel *c;
+	int matched = 0;
+
+	cached_channels = ast_channel_cache_all();
+
+	iter = ao2_iterator_init(cached_channels, 0);
+	for (; (snapshot = ao2_iterator_next(&iter)); ao2_ref(snapshot, -1)) {
+		if ((!matchfn || !matchfn(snapshot->base->name, data))
+		   && (c = ast_channel_get_by_name(snapshot->base->name))) {
+			ast_cli(a->fd, "Requested Hangup on channel '%s'\n", snapshot->base->name);
+			ast_softhangup(c, AST_SOFTHANGUP_EXPLICIT);
+			c = ast_channel_unref(c);
+			matched++;
+		}
+	}
+	ao2_iterator_destroy(&iter);
+	ao2_ref(cached_channels, -1);
+
+	return matched;
+}
+
+#define arg_looks_like_regex(n) \
+	(*n == '/' && n[strlen(n) - 1] == '/')
+
+#define arg_looks_like_glob(n) \
+	(strcspn(n, "?*[") < strlen(n))
+
 static char *handle_softhangup(struct ast_cli_entry *e, int cmd, struct ast_cli_args *a)
 {
 	struct ast_channel *c = NULL;
 	static const char * const completions[] = { "all", NULL };
-	char *complete;
+	char *complete = NULL;
+	int x;
 
 	switch (cmd) {
 	case CLI_INIT:
 		e->command = "channel request hangup";
 		e->usage =
-			"Usage: channel request hangup <channel>|<all>\n"
-			"       Request that a channel be hung up. The hangup takes effect\n"
-			"       the next time the driver reads or writes from the channel.\n"
+			"Usage: channel request hangup <all>|<channel> [<channel> ...]\n"
+			"       Request that one or more channels be hung up. The hangup takes\n"
+			"       effect the next time the driver reads or writes from the channel.\n\n"
 			"       If 'all' is specified instead of a channel name, all channels\n"
-			"       will see the hangup request.\n";
+			"       will see the hangup request.\n\n"
+			"       A POSIX Extended Regular Expression can be provided in the place\n"
+			"       of a fixed channel name by wrapping it in forward slashes\n"
+			"       (e.g. /^PJSIP.*/). Note that the expression will match any part\n"
+			"       of the channel name unless anchored explicitly by ^ and/or $.\n\n"
+			"       Finally, wildcards (*) and other glob-like characters can also\n"
+			"       be used to match more than one channel. Similar to how path globs\n"
+			"       behave, a forward slash cannot be matched with a wildcard or\n"
+			"       bracket expression. In other words, if you want to hangup all\n"
+			"       Local channels, you must specify Local/* and not Loc*.\n";
 		return NULL;
 	case CLI_GENERATE:
-		if (a->pos != e->args) {
+		if (a->pos < e->args) {
 			return NULL;
+		} else if (a->pos == e->args) {
+			complete = ast_cli_complete(a->word, completions, a->n);
 		}
-		complete = ast_cli_complete(a->word, completions, a->n);
 		if (!complete) {
-			complete = ast_complete_channels(a->line, a->word, a->pos, a->n - 1, e->args);
+			complete = ast_complete_channels(a->line, a->word, a->pos, a->n - 1, a->pos);
 		}
 		return complete;
 	}
 
-	if (a->argc != 4) {
+	if (a->argc < 4) {
 		return CLI_SHOWUSAGE;
 	}
 
 	if (!strcasecmp(a->argv[3], "all")) {
-		struct ast_channel_iterator *iter = NULL;
-		if (!(iter = ast_channel_iterator_all_new())) {
-			return CLI_FAILURE;
-		}
-		for (; iter && (c = ast_channel_iterator_next(iter)); ast_channel_unref(c)) {
+		channel_hangup_matches(a, NULL, NULL);
+		return CLI_SUCCESS;
+	}
+
+	for (x = e->args; x < a->argc; x++) {
+		/* Try to find a literal channel name first */
+		if ((c = ast_channel_get_by_name(a->argv[x]))) {
 			ast_channel_lock(c);
 			ast_cli(a->fd, "Requested Hangup on channel '%s'\n", ast_channel_name(c));
 			ast_softhangup(c, AST_SOFTHANGUP_EXPLICIT);
 			ast_channel_unlock(c);
+			c = ast_channel_unref(c);
+			continue;
 		}
-		ast_channel_iterator_destroy(iter);
-	} else if ((c = ast_channel_get_by_name(a->argv[3]))) {
-		ast_channel_lock(c);
-		ast_cli(a->fd, "Requested Hangup on channel '%s'\n", ast_channel_name(c));
-		ast_softhangup(c, AST_SOFTHANGUP_EXPLICIT);
-		ast_channel_unlock(c);
-		c = ast_channel_unref(c);
-	} else {
-		ast_cli(a->fd, "%s is not a known channel\n", a->argv[3]);
+
+		if (arg_looks_like_regex(a->argv[x])) {
+			char *pattern = ast_strdup(a->argv[x]);
+			regex_t re;
+			int res;
+
+			if (!pattern) {
+				return CLI_FAILURE;
+			}
+
+			pattern[strlen(pattern) - 1] = 0;
+			res = regcomp(&re, &pattern[1], REG_EXTENDED | REG_ICASE | REG_NOSUB);
+			ast_free(pattern);
+			if (res) {
+				char errbuf[MAX_REGEX_ERROR_LEN];
+				regerror(res, &re, errbuf, sizeof(errbuf));
+				ast_cli(a->fd, "%s is not a valid POSIX Extended Regular Expression: %s\n",
+					a->argv[x], errbuf);
+				continue;
+			}
+
+			if (!channel_hangup_matches(a, channel_match_by_regex, &re)) {
+				ast_cli(a->fd, "%s did not match a known channel\n", a->argv[x]);
+			}
+			regfree(&re);
+		} else if (arg_looks_like_glob(a->argv[x])) {
+#if defined(HAVE_FNM_CASEFOLD)
+			if (!channel_hangup_matches(a, channel_match_by_glob, a->argv[x])) {
+				ast_cli(a->fd, "%s did not match a known channel\n", a->argv[x]);
+			}
+#else
+			char *pattern = ast_str_to_lower(ast_strdup(a->argv[x]));
+			if (pattern) {
+				if (!channel_hangup_matches(a, channel_match_by_glob, pattern)) {
+					ast_cli(a->fd, "%s did not match a known channel\n", a->argv[x]);
+				}
+				ast_free(pattern);
+			} else {
+				return CLI_FAILURE;
+			}
+#endif
+		} else {
+			ast_cli(a->fd, "%s is not a known channel\n", a->argv[x]);
+		}
 	}
 
 	return CLI_SUCCESS;
@@ -1535,10 +1646,7 @@ static char *handle_core_set_debug_channel(struct ast_cli_entry *e, int cmd, str
 		return NULL;
 	}
 
-	if (cmd == (CLI_HANDLER + 1000)) {
-		/* called from handle_nodebugchan_deprecated */
-		args.is_off = 1;
-	} else if (a->argc == e->args + 2) {
+	if (a->argc == e->args + 2) {
 		/* 'core set debug channel {all|chan_id}' */
 		if (!strcasecmp(a->argv[e->args + 1], "off"))
 			args.is_off = 1;
@@ -1612,33 +1720,6 @@ static char *handle_debug_category(struct ast_cli_entry *e, int cmd, struct ast_
 	return CLI_SUCCESS;
 }
 
-static char *handle_nodebugchan_deprecated(struct ast_cli_entry *e, int cmd, struct ast_cli_args *a)
-{
-	char *res;
-
-	switch (cmd) {
-	case CLI_INIT:
-		e->command = "no debug channel";
-		return NULL;
-	case CLI_HANDLER:
-		/* exit out of switch statement */
-		break;
-	default:
-		return NULL;
-	}
-
-	if (a->argc != e->args + 1)
-		return CLI_SHOWUSAGE;
-
-	/* add a 'magic' value to the CLI_HANDLER command so that
-	 * handle_core_set_debug_channel() will act as if 'off'
-	 * had been specified as part of the command
-	 */
-	res = handle_core_set_debug_channel(e, CLI_HANDLER + 1000, a);
-
-	return res;
-}
-
 static char *handle_showchan(struct ast_cli_entry *e, int cmd, struct ast_cli_args *a)
 {
 	struct ast_channel *chan;
@@ -1656,6 +1737,7 @@ static char *handle_showchan(struct ast_cli_entry *e, int cmd, struct ast_cli_ar
 	ast_callid callid;
 	char callid_buf[32];
 	int stream_num;
+	RAII_VAR(char *, tenant_id, NULL, ast_free);
 
 	switch (cmd) {
 	case CLI_INIT:
@@ -1714,12 +1796,17 @@ static char *handle_showchan(struct ast_cli_entry *e, int cmd, struct ast_cli_ar
 		ast_callid_strnprint(callid_buf, sizeof(callid_buf), callid);
 	}
 
+	if (!ast_strlen_zero(ast_channel_tenantid(chan))) {
+		ast_asprintf(&tenant_id, "       TenantID: %s\n", ast_channel_tenantid(chan));
+	}
+
 	ast_str_append(&output, 0,
 		" -- General --\n"
 		"           Name: %s\n"
 		"           Type: %s\n"
 		"       UniqueID: %s\n"
 		"       LinkedID: %s\n"
+		"%s"
 		"      Caller ID: %s\n"
 		" Caller ID Name: %s\n"
 		"Connected Line ID: %s\n"
@@ -1729,6 +1816,8 @@ static char *handle_showchan(struct ast_cli_entry *e, int cmd, struct ast_cli_ar
 		"    DNID Digits: %s\n"
 		"       Language: %s\n"
 		"          State: %s (%u)\n"
+		" RawWriteFormat: %s\n"
+		"  RawReadFormat: %s\n"
 		"  NativeFormats: %s\n"
 		"    WriteFormat: %s\n"
 		"     ReadFormat: %s\n"
@@ -1745,11 +1834,12 @@ static char *handle_showchan(struct ast_cli_entry *e, int cmd, struct ast_cli_ar
 		"   Pickup Group: %llu\n"
 		"    Application: %s\n"
 		"           Data: %s\n"
-		" Call Identifer: %s\n",
+		" Call Identifier: %s\n",
 		ast_channel_name(chan),
 		ast_channel_tech(chan)->type,
 		ast_channel_uniqueid(chan),
 		ast_channel_linkedid(chan),
+		!ast_strlen_zero(tenant_id) ? tenant_id : "",
 		S_COR(ast_channel_caller(chan)->id.number.valid,
 		      ast_channel_caller(chan)->id.number.str, "(N/A)"),
 		S_COR(ast_channel_caller(chan)->id.name.valid,
@@ -1766,6 +1856,8 @@ static char *handle_showchan(struct ast_cli_entry *e, int cmd, struct ast_cli_ar
 		ast_channel_language(chan),
 		ast_state2str(ast_channel_state(chan)),
 		ast_channel_state(chan),
+		ast_format_get_name(ast_channel_rawwriteformat(chan)),
+		ast_format_get_name(ast_channel_rawreadformat(chan)),
 		ast_format_cap_get_names(ast_channel_nativeformats(chan), &codec_buf),
 		ast_format_get_name(ast_channel_writeformat(chan)),
 		ast_format_get_name(ast_channel_readformat(chan)),
@@ -1961,7 +2053,7 @@ static char *handle_cli_wait_fullybooted(struct ast_cli_entry *e, int cmd, struc
 		return NULL;
 	}
 
-	while (!ast_test_flag(&ast_options, AST_OPT_FLAG_FULLY_BOOTED)) {
+	while (!ast_fully_booted) {
 		usleep(100);
 	}
 
@@ -2046,7 +2138,6 @@ static struct ast_cli_entry cli_cli[] = {
 };
 
 static struct ast_cli_entry cli_channels_cli[] = {
-	AST_CLI_DEFINE(handle_nodebugchan_deprecated, "Disable debugging on channel(s)"),
 	AST_CLI_DEFINE(handle_chanlist, "Display information on channels"),
 	AST_CLI_DEFINE(handle_showcalls, "Display information on calls"),
 	AST_CLI_DEFINE(handle_showchan, "Display information on a specific channel"),

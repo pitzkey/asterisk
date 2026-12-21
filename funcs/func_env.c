@@ -39,6 +39,9 @@
 
 /*** DOCUMENTATION
 	<function name="ENV" language="en_US">
+		<since>
+			<version>1.2.0</version>
+		</since>
 		<synopsis>
 			Gets or sets the environment variable specified.
 		</synopsis>
@@ -101,6 +104,9 @@
 		</description>
 	</function>
 	<function name="STAT" language="en_US">
+		<since>
+			<version>1.4.0</version>
+		</since>
 		<synopsis>
 			Does a check on the specified file.
 		</synopsis>
@@ -127,6 +133,9 @@
 		</description>
 	</function>
 	<function name="FILE" language="en_US">
+		<since>
+			<version>1.6.0</version>
+		</since>
 		<synopsis>
 			Read or write text file.
 		</synopsis>
@@ -135,6 +144,9 @@
 			<parameter name="offset">
 				<para>Maybe specified as any number. If negative, <replaceable>offset</replaceable> specifies the number
 				of bytes back from the end of the file.</para>
+				<note>
+					<para>Line offsets begin at 0, not 1.</para>
+				</note>
 			</parameter>
 			<parameter name="length">
 				<para>If specified, will limit the length of the data read to that size. If negative,
@@ -164,13 +176,13 @@
 				used to delimit the type of line terminators in line mode.</para>
 				<optionlist>
 					<option name="u">
-						<para>Unix newline format.</para>
+						<para>Unix newline format (LF).</para>
 					</option>
 					<option name="d">
-						<para>DOS newline format.</para>
+						<para>DOS newline format (CR LF).</para>
 					</option>
 					<option name="m">
-						<para>Macintosh newline format.</para>
+						<para>Macintosh newline format (CR).</para>
 					</option>
 				</optionlist>
 			</parameter>
@@ -245,6 +257,9 @@
 		</see-also>
 	</function>
 	<function name="FILE_COUNT_LINE" language="en_US">
+		<since>
+			<version>1.8.0</version>
+		</since>
 		<synopsis>
 			Obtains the number of lines of a text file.
 		</synopsis>
@@ -280,6 +295,9 @@
 		</see-also>
 	</function>
 	<function name="FILE_FORMAT" language="en_US">
+		<since>
+			<version>1.8.0</version>
+		</since>
 		<synopsis>
 			Return the newline format of a text file.
 		</synopsis>
@@ -307,7 +325,6 @@
 		<since>
 			<version>16.21.0</version>
 			<version>18.7.0</version>
-			<version>19.0.0</version>
 		</since>
 		<synopsis>
 			Return the name of a file.
@@ -330,7 +347,6 @@
 		<since>
 			<version>16.21.0</version>
 			<version>18.7.0</version>
-			<version>19.0.0</version>
 		</since>
 		<synopsis>
 			Return the directory of a file.
@@ -534,9 +550,9 @@ static int file_count_line(struct ast_channel *chan, const char *cmd, char *data
 #define LINE_COUNTER(cptr, term, counter) \
 	if (*cptr == '\n' && term == FF_UNIX) { \
 		counter++; \
-	} else if (*cptr == '\n' && term == FF_DOS && dos_state == 0) { \
+	} else if (*cptr == '\r' && term == FF_DOS && dos_state == 0) { \
 		dos_state = 1; \
-	} else if (*cptr == '\r' && term == FF_DOS && dos_state == 1) { \
+	} else if (*cptr == '\n' && term == FF_DOS && dos_state == 1) { \
 		dos_state = 0; \
 		counter++; \
 	} else if (*cptr == '\r' && term == FF_MAC) { \

@@ -49,6 +49,10 @@
 #include "asterisk/pbx.h"
 #include "asterisk/sorcery.h"
 #include "asterisk/vector.h"
+#include "asterisk/stasis.h"
+#include "asterisk/acl.h"
+#include "asterisk/security_events.h"
+#include "asterisk/lock.h"
 
 /*** DOCUMENTATION
 	<configInfo name="res_pjsip_config_wizard" language="en_US">
@@ -134,7 +138,7 @@
 					<description><para>A comma-separated list of remote hosts in the form of
 					<replaceable>host</replaceable>[:<replaceable>port</replaceable>].
 					If set, an aor static contact and an identify match will be created for each
-					entry in the list.  If send_registrations is also set, a registration will
+					entry in the list.  If sends_registrations is also set, a registration will
 					also be created for each.</para></description>
 				</configOption>
 				<configOption name="outbound_proxy">
@@ -154,11 +158,11 @@
 				<configOption name="sends_registrations" default="no">
 					<synopsis>Send outbound registrations to remote hosts.</synopsis>
 					<description><para>remote_hosts is required and a registration object will
-					be created for each host in the remote _hosts string.  If authentication is required,
+					be created for each host in the remote_hosts string.  If authentication is required,
 					sends_auth and an outbound_auth/username must also be supplied.</para></description>
 				</configOption>
 				<configOption name="sends_line_with_registrations" default="no">
-					<synopsis>Sets "line" and "endpoint parameters on registrations.</synopsis>
+					<synopsis>Sets "line" and "endpoint" parameters on registrations.</synopsis>
 					<description><para>Setting this to true will cause the wizard to skip the
 					creation of an identify object to match incoming requests to the endpoint and
 					instead add the line and endpoint parameters to the outbound registration object.
@@ -167,7 +171,7 @@
 				<configOption name="accepts_registrations" default="no">
 					<synopsis>Accept inbound registration from remote hosts.</synopsis>
 					<description><para>An AOR with dynamic contacts will be created.  If
-					the number of contacts nneds to be limited, set aor/max_contacts.</para></description>
+					the number of contacts needs to be limited, set aor/max_contacts.</para></description>
 				</configOption>
 				<configOption name="has_phoneprov" default="no">
 					<synopsis>Create a phoneprov object for this endpoint.</synopsis>
@@ -297,6 +301,31 @@ static AST_VECTOR_RW(object_type_wizards, struct object_type_wizard *) object_ty
 
 const static char *object_types[] = {"phoneprov", "registration", "identify", "endpoint", "aor", "auth", NULL};
 
+/*
+ * Sorcery observers do not receive the reload reason, so track Named ACL
+ * initiated reloads while they are pending or running.
+ */
+static int named_acl_reload_count = 0;
+static struct stasis_subscription *acl_change_sub;
+AST_MUTEX_DEFINE_STATIC(config_wizard_observer_lock);
+
+#define IS_ACL_RELOAD_ACTIVE() (ast_atomic_fetchadd_int(&named_acl_reload_count, 0) > 0)
+
+static int reload_module(void);
+
+/*! \brief Callback for Named ACL changed */
+static void acl_change_stasis_cb(void *data, struct stasis_subscription *sub, struct stasis_message *message)
+{
+	if (stasis_message_type(message) != ast_named_acl_change_type()) {
+		return;
+	}
+
+	ast_debug(3, "PJSIP Wizard: Named ACL change detected via Stasis. Triggering reload.\n");
+	ast_atomic_fetchadd_int(&named_acl_reload_count, +1);
+	reload_module();
+	ast_atomic_fetchadd_int(&named_acl_reload_count, -1);
+}
+
 static int is_one_of(const char *needle, const char *haystack[])
 {
 	int i;
@@ -425,7 +454,7 @@ static int add_extension(struct ast_context *context, const char *exten,
 	char *data = NULL;
 	char *app = NULL;
 	void *free_ptr = NULL;
-	char *paren;
+	const char *paren;
 	const char *context_name;
 
 	if (!context || ast_strlen_zero(exten) || ast_strlen_zero(application)) {
@@ -1030,9 +1059,6 @@ static void instance_created_observer(const char *name, struct ast_sorcery *sorc
 static void instance_destroying_observer(const char *name, struct ast_sorcery *sorcery);
 static void object_type_loaded_observer(const char *name,
 	const struct ast_sorcery *sorcery, const char *object_type, int reloaded);
-static void wizard_mapped_observer(const char *name, struct ast_sorcery *sorcery,
-	const char *object_type, struct ast_sorcery_wizard *wizard,
-	const char *wizard_args, void *wizard_data);
 static void object_type_registered_observer(const char *name,
 	struct ast_sorcery *sorcery, const char *object_type);
 
@@ -1042,7 +1068,6 @@ const static struct ast_sorcery_global_observer global_observer = {
 };
 
 struct ast_sorcery_instance_observer observer = {
-	.wizard_mapped = wizard_mapped_observer,
 	.object_type_registered = object_type_registered_observer,
 	.object_type_loaded = object_type_loaded_observer,
 };
@@ -1056,6 +1081,7 @@ static void object_type_loaded_observer(const char *name,
 	char *filename = "pjsip_wizard.conf";
 	struct ast_flags flags = { 0 };
 	struct ast_config *cfg;
+	SCOPED_MUTEX(lock, &config_wizard_observer_lock);
 
 	if (!strstr("auth aor endpoint identify registration phoneprov", object_type)) {
 		/* Not interested. */
@@ -1068,7 +1094,9 @@ static void object_type_loaded_observer(const char *name,
 		return;
 	}
 
-	if (reloaded && otw->last_config) {
+	/* Only use the FILEUNCHANGED optimization if the ACLs haven't changed.
+	 * If ACLs changed, we force a reload of the config file to re-evaluate rules. */
+	if (reloaded && otw->last_config && !IS_ACL_RELOAD_ACTIVE()) {
 		flags.flags = CONFIG_FLAG_FILEUNCHANGED;
 	}
 
@@ -1093,6 +1121,14 @@ static void object_type_loaded_observer(const char *name,
 		if (otw->last_config) {
 			last_cat = ast_category_get(otw->last_config, id, "type=^wizard$");
 			changes = !ast_variable_lists_match(ast_category_first(category), ast_category_first(last_cat), 1);
+
+			/* If the ACL has changed, we assume EVERYTHING might have changed.
+			 * We force an update for all wizard objects. */
+			if (!changes && reloaded && IS_ACL_RELOAD_ACTIVE()) {
+				ast_debug(3, "Forcing update of wizard '%s' due to global ACL change.\n", id);
+				changes = 1;
+			}
+
 			if (last_cat) {
 				ast_category_delete(otw->last_config, last_cat);
 			}
@@ -1146,20 +1182,22 @@ static void object_type_loaded_observer(const char *name,
 	otw->last_config = cfg;
 }
 
-/*! \brief When each wizard is mapped, save it off to the vector. */
-static void wizard_mapped_observer(const char *name, struct ast_sorcery *sorcery,
-	const char *object_type, struct ast_sorcery_wizard *wizard,
-	const char *wizard_args, void *wizard_data)
+/*! \brief When each object type is registered, map a memory wizard to it. */
+static void object_type_registered_observer(const char *name,
+	struct ast_sorcery *sorcery, const char *object_type)
 {
+	struct ast_sorcery_wizard *wizard;
+	void *wizard_data;
 	struct object_type_wizard *otw;
 
-	if (!is_one_of(object_type, object_types)) {
-		/* Not interested. */
-		return;
-	}
+	if (is_one_of(object_type, object_types)) {
+		if (ast_sorcery_object_type_apply_wizard(sorcery, object_type,
+			"memory", "pjsip_wizard", AST_SORCERY_WIZARD_APPLY_READONLY | AST_SORCERY_WIZARD_APPLY_ALLOW_DUPLICATE,
+			&wizard, &wizard_data) != AST_SORCERY_APPLY_SUCCESS) {
+			ast_log(LOG_ERROR, "Unable to apply pjsip_wizard to object type '%s'\n", object_type);
+			return;
+		}
 
-	/* We're only interested in memory wizards with the pjsip_wizard tag. */
-	if (wizard_args && !strcmp(wizard_args, "pjsip_wizard")) {
 		otw = ast_malloc(sizeof(*otw) + strlen(object_type) + 1);
 		if (!otw) {
 			return;
@@ -1177,15 +1215,7 @@ static void wizard_mapped_observer(const char *name, struct ast_sorcery *sorcery
 			ast_debug(1, "Wizard mapped for object_type '%s'\n", object_type);
 		}
 		AST_VECTOR_RW_UNLOCK(&object_type_wizards);
-	}
-}
 
-/*! \brief When each object type is registered, map a memory wizard to it. */
-static void object_type_registered_observer(const char *name,
-	struct ast_sorcery *sorcery, const char *object_type)
-{
-	if (is_one_of(object_type, object_types)) {
-		ast_sorcery_apply_wizard_mapping(sorcery, object_type, "memory", "pjsip_wizard", 0);
 	}
 }
 
@@ -1226,7 +1256,7 @@ static char *handle_export_primitives(struct ast_cli_entry *e, int cmd, struct a
 	case CLI_INIT:
 		e->command = "pjsip export config_wizard primitives [to]";
 		e->usage =
-			"Usage: pjsip export config_wizard primitives [ to <filename ]\n"
+			"Usage: pjsip export config_wizard primitives [ to <filename> ]\n"
 			"       Export the config_wizard objects as pjsip primitives to\n"
 			"       the console or to <filename>\n";
 		return NULL;
@@ -1312,17 +1342,74 @@ static struct ast_cli_entry config_wizard_cli[] = {
 	AST_CLI_DEFINE(handle_export_primitives, "Export config wizard primitives"),
 };
 
+/*!
+ * \internal
+ * \brief Reload configuration within a PJSIP thread
+ */
+static int reload_configuration_task(void *obj)
+{
+	struct ast_sorcery *sip_sorcery = ast_sip_get_sorcery();
+	if (sip_sorcery) {
+		ast_sorcery_reload(sip_sorcery);
+	}
+	return 0;
+}
+
+static int reload_module(void)
+{
+	if (ast_sip_push_task_wait_servant(NULL, reload_configuration_task, NULL)) {
+		ast_log(LOG_WARNING, "Failed to reload PJSIP\n");
+		return -1;
+	}
+
+	return 0;
+}
+
 static int load_module(void)
 {
 	AST_VECTOR_RW_INIT(&object_type_wizards, 12);
 	ast_sorcery_global_observer_add(&global_observer);
 	ast_cli_register_multiple(config_wizard_cli, ARRAY_LEN(config_wizard_cli));
 
+	acl_change_sub = stasis_subscribe(ast_security_topic(), acl_change_stasis_cb, NULL);
+
+	/* If the PJSIP sorcery instance exists it means that we have been explicitly
+	 * loaded and things are potentially already set up. Since we won't receive any
+	 * observer callbacks informing us of this we add ourselves to the instance
+	 * as an observer in case it goes away, and determine which object types have
+	 * been registered and synthesize the observer callbacks for them. Once done
+	 * we force a reload so we are aware of the state of things.
+	 */
+	if (ast_sip_get_sorcery()) {
+		int i;
+
+		ast_module_ref(ast_module_info->self);
+		ast_sorcery_instance_observer_add(ast_sip_get_sorcery(), &observer);
+
+		/* See which object types already exist */
+		for (i = 0; i < ARRAY_LEN(object_types); ++i) {
+			if (!object_types[i]) {
+				break;
+			} else if (!ast_sorcery_get_object_type(ast_sip_get_sorcery(), object_types[i])) {
+				continue;
+			}
+
+			object_type_registered_observer("res_pjsip", ast_sip_get_sorcery(),
+				object_types[i]);
+		}
+
+		ast_sorcery_reload(ast_sip_get_sorcery());
+	}
+
 	return AST_MODULE_LOAD_SUCCESS;
 }
 
 static int unload_module(void)
 {
+	if (acl_change_sub) {
+		acl_change_sub = stasis_unsubscribe_and_join(acl_change_sub);
+	}
+
 	ast_cli_unregister_multiple(config_wizard_cli, ARRAY_LEN(config_wizard_cli));
 	ast_sorcery_global_observer_remove(&global_observer);
 	AST_VECTOR_REMOVE_ALL_CMP_UNORDERED(&object_type_wizards, NULL, NOT_EQUALS, OTW_DELETE_CB);
@@ -1334,6 +1421,7 @@ static int unload_module(void)
 AST_MODULE_INFO(ASTERISK_GPL_KEY, AST_MODFLAG_GLOBAL_SYMBOLS | AST_MODFLAG_LOAD_ORDER, "PJSIP Config Wizard",
 	.support_level = AST_MODULE_SUPPORT_CORE,
 	.load = load_module,
+	.reload = reload_module,
 	.unload = unload_module,
 	.load_pri = AST_MODPRI_REALTIME_DRIVER,
 );

@@ -227,6 +227,7 @@ enum ast_cdr_settings {
 	CDR_CHANNEL_DEFAULT_ENABLED = 1 << 7, /*!< Whether CDR is enabled for each channel by default */
 	CDR_IGNORE_STATE_CHANGES = 1 << 8,	/*!< Whether to ignore bridge and other call state change events */
 	CDR_IGNORE_DIAL_CHANGES = 1 << 9,	/*!< Whether to ignore dial state changes */
+	CDR_CANCEL_DISPOSITION_ENABLED = 1 << 10, /*!< Whether to enable CANCEL disposition in CDR */
 };
 
 /*! \brief CDR Batch Mode settings */
@@ -260,6 +261,7 @@ enum ast_cdr_disposition {
 	AST_CDR_BUSY       = (1 << 2),
 	AST_CDR_ANSWERED   = (1 << 3),
 	AST_CDR_CONGESTION = (1 << 4),
+	AST_CDR_CANCEL     = (1 << 5),
 };
 
 
@@ -277,8 +279,10 @@ struct ast_cdr_config {
  * \brief Responsible for call detail data
  */
 struct ast_cdr {
-	/*! Caller*ID with text */
-	char clid[AST_MAX_EXTENSION];
+	/*! Caller*ID with text, "name" <number>.  Sized independently of
+	 *  AST_MAX_EXTENSION to hold an 80 character value of up to 4 byte
+	 *  (utf8mb4) characters, matching the clid column of the schema. */
+	char clid[512];
 	/*! Caller*ID number */
 	char src[AST_MAX_EXTENSION];
 	/*! Destination extension */
@@ -317,6 +321,10 @@ struct ast_cdr {
 	char uniqueid[AST_MAX_UNIQUEID];
 	/*! Linked group Identifier */
 	char linkedid[AST_MAX_UNIQUEID];
+	/*! Channel tenant Identifier */
+	char tenantid[AST_MAX_TENANT_ID];
+	/*! Channel tenant Identifier of the last person we talked to */
+	char peertenantid[AST_MAX_TENANT_ID];
 	/*! User field */
 	char userfield[AST_MAX_USER_FIELD];
 	/*! Sequence field */

@@ -39,6 +39,7 @@
 #include "asterisk/mod_format.h"
 #include "asterisk/cli.h"
 #include "asterisk/channel.h"
+#include "asterisk/cel.h"
 #include "asterisk/sched.h"
 #include "asterisk/translate.h"
 #include "asterisk/utils.h"
@@ -53,18 +54,6 @@
 #include "asterisk/json.h"
 #include "asterisk/stasis_system.h"
 #include "asterisk/media_cache.h"
-
-/*! \brief
- * The following variable controls the layout of localized sound files.
- * If 0, use the historical layout with prefix just before the filename
- * (i.e. digits/en/1.gsm , digits/it/1.gsm or default to digits/1.gsm),
- * if 1 put the prefix at the beginning of the filename
- * (i.e. en/digits/1.gsm, it/digits/1.gsm or default to digits/1.gsm).
- * The latter permits a language to be entirely in one directory.
- *
- * This is settable in asterisk.conf.
- */
-int ast_language_is_prefix = 1;
 
 static AST_RWLIST_HEAD_STATIC(formats, ast_format_def);
 
@@ -121,6 +110,17 @@ static int publish_format_update(const struct ast_format_def *f, struct stasis_m
 	return 0;
 }
 
+/*!
+ * \brief Space required to store the longest extension from all registered file formats
+ *
+ * Stores the length, in bytes, of the longest extension from all registered file formats
+ * (<tt>struct ast_format_def</tt>). This is only updated during registration because it
+ * was easier to implement this way and only wastes a few bytes in the worst case.
+ *
+ * \note Protected by the \c formats list lock.
+ */
+static unsigned maximum_extension_length;
+
 int __ast_format_def_register(const struct ast_format_def *f, struct ast_module *mod)
 {
 	struct ast_format_def *tmp;
@@ -150,6 +150,17 @@ int __ast_format_def_register(const struct ast_format_def *f, struct ast_module 
 	}
 
 	memset(&tmp->list, 0, sizeof(tmp->list));
+
+	/* Calculate the maximum extension length */
+	{
+		char *storage = ast_strdupa(tmp->exts);
+		char *stringp = storage;
+		const char *ext;
+
+		while ((ext = strsep(&stringp, "|"))) {
+			maximum_extension_length = MAX(maximum_extension_length, strlen(ext));
+		}
+	}
 
 	AST_RWLIST_INSERT_HEAD(&formats, tmp, list);
 	AST_RWLIST_UNLOCK(&formats);
@@ -184,11 +195,11 @@ int ast_format_def_unregister(const char *name)
 	return res;
 }
 
-FILE *ast_file_mkftemp(char *template, mode_t mode)
+FILE *ast_file_mkftemp(char *template_name, mode_t mode)
 {
 	FILE *p = NULL;
-	int pfd = mkstemp(template);
-	chmod(template, mode);
+	int pfd = mkstemp(template_name);
+	chmod(template_name, mode);
 	if (pfd > -1) {
 		p = fdopen(pfd, "w+");
 		if (!p) {
@@ -221,15 +232,25 @@ int ast_file_fdtemp(const char *path, char **filename, const char *template_name
 
 int ast_stopstream(struct ast_channel *tmp)
 {
+	struct ast_json * cel_event = NULL;
+
 	ast_channel_lock(tmp);
 
 	/* Stop a running stream if there is one */
 	if (ast_channel_stream(tmp)) {
 		ast_closestream(ast_channel_stream(tmp));
 		ast_channel_stream_set(tmp, NULL);
+
+		cel_event = ast_json_pack("{ s: s }", "event", "FILE_STREAM_END");
+		if (cel_event) {
+			ast_cel_publish_event(tmp, AST_CEL_STREAM_END, cel_event);
+		}
+
 		if (ast_channel_oldwriteformat(tmp) && ast_set_write_format(tmp, ast_channel_oldwriteformat(tmp)))
 			ast_log(LOG_WARNING, "Unable to restore format back to %s\n", ast_format_get_name(ast_channel_oldwriteformat(tmp)));
 	}
+	ast_json_unref(cel_event);
+
 	/* Stop the video stream too */
 	if (ast_channel_vstream(tmp) != NULL) {
 		ast_closestream(ast_channel_vstream(tmp));
@@ -289,7 +310,7 @@ int ast_writestream(struct ast_filestream *fs, struct ast_frame *f)
 
 				/* the translator may have returned multiple frames, so process them */
 				for (cur = trf; cur; cur = AST_LIST_NEXT(cur, frame_list)) {
-					if ((res = fs->fmt->write(fs, trf))) {
+					if ((res = fs->fmt->write(fs, cur))) {
 						ast_log(LOG_WARNING, "Translated frame write failed\n");
 						break;
 					}
@@ -341,27 +362,74 @@ static int copy(const char *infile, const char *outfile)
 }
 
 /*!
+ * \internal
+ * \brief Allocate a filename template with room for all registered extensions
+ *
+ * \note You must hold the \c formats list lock when calling this function
+ *
+ * \param[in] filename The name of the file, which may be an absolute path
+ * \param[out] extension_start On return, points to the memory offset within the returned
+ * string where candidate extensions should be stored
+ *
+ * \retval An allocated string large enough to accommodate all registered filename
+ * extensions which must be freed by the caller, or \c NULL on allocation failure
+ */
+static char *build_filename_template(const char *filename, char **extension_start)
+{
+	char *fn;
+	int prefix_length;
+	int res;
+
+	if (filename[0] == '/') {
+		res = ast_asprintf(&fn, "%s.%n%*s",
+			filename, &prefix_length, maximum_extension_length, "");
+	} else {
+		res = ast_asprintf(&fn, "%s/sounds/%s.%n%*s",
+			ast_config_AST_DATA_DIR,
+			filename, &prefix_length, maximum_extension_length, "");
+	}
+
+	if (res == -1) {
+		return NULL;
+	}
+
+	*extension_start = fn + prefix_length;
+	return fn;
+}
+
+/*!
+ * \internal
+ * \brief Perform filename extension translation if necessary
+ *
+ * \note The length of any translated extension must be less than or equal to the length
+ * of the extension it is replacing.
+ */
+static const char *translate_extension(const char *extension)
+{
+	/* The wav49 -> WAV translation is duplicated in apps/app_mixmonitor.c, so
+	   if you change it here you need to change it there as well */
+	if (!strcmp(extension, "wav49")) {
+		return "WAV";
+	}
+	return extension;
+}
+
+/*!
  * \brief construct a filename. Absolute pathnames are preserved,
  * relative names are prefixed by the sounds/ directory.
- * The wav49 suffix is replaced by 'WAV'.
  * Returns a malloc'ed string to be freed by the caller.
  */
 static char *build_filename(const char *filename, const char *ext)
 {
 	char *fn = NULL;
 
-	/* The wav49 -> WAV translation is duplicated in apps/app_mixmonitor.c, so
-	   if you change it here you need to change it there as well */
-	if (!strcmp(ext, "wav49"))
-		ext = "WAV";
-
 	if (filename[0] == '/') {
-		if (ast_asprintf(&fn, "%s.%s", filename, ext) < 0) {
+		if (ast_asprintf(&fn, "%s.%s", filename, translate_extension(ext)) < 0) {
 			fn = NULL;
 		}
 	} else {
 		if (ast_asprintf(&fn, "%s/sounds/%s.%s",
-			     ast_config_AST_DATA_DIR, filename, ext) < 0) {
+				ast_config_AST_DATA_DIR, filename, translate_extension(ext)) < 0) {
 			fn = NULL;
 		}
 	}
@@ -451,6 +519,7 @@ static void filestream_destructor(void *arg)
 
 	ast_free(f->filename);
 	ast_free(f->realfilename);
+	ast_free(f->open_extension);
 	if (f->vfs)
 		ast_closestream(f->vfs);
 	ast_free(f->write_buffer);
@@ -551,7 +620,17 @@ static int filehelper(const char *filename, const void *arg2, const char *fmt, c
 	struct ast_format_def *f;
 	int res = (action == ACTION_EXISTS) ? 0 : -1;
 
+	char *extension_start;
+	char *fn;
+
 	AST_RWLIST_RDLOCK(&formats);
+
+	fn = build_filename_template(filename, &extension_start);
+	if (!fn) {
+		AST_RWLIST_UNLOCK(&formats);
+		return res;
+	}
+
 	/* Check for a specific format */
 	AST_RWLIST_TRAVERSE(&formats, f, list) {
 		char *ext = NULL;
@@ -569,13 +648,11 @@ static int filehelper(const char *filename, const void *arg2, const char *fmt, c
 		stringp = storage;
 		while ( (ext = strsep(&stringp, "|")) ) {
 			struct stat st;
-			char *fn = build_filename(filename, ext);
 
-			if (fn == NULL)
-				continue;
+			/* Append the extension to our template */
+			strcpy(extension_start, translate_extension(ext));
 
 			if ( stat(fn, &st) ) { /* file not existent */
-				ast_free(fn);
 				continue;
 			}
 			/* for 'OPEN' we need to be sure that the format matches
@@ -589,21 +666,20 @@ static int filehelper(const char *filename, const void *arg2, const char *fmt, c
 				if ((ast_format_cmp(ast_channel_writeformat(chan), f->format) == AST_FORMAT_CMP_NOT_EQUAL) &&
 				     !(((ast_format_get_type(f->format) == AST_MEDIA_TYPE_AUDIO) && fmt) ||
 					  ((ast_format_get_type(f->format) == AST_MEDIA_TYPE_VIDEO) && fmt))) {
-					ast_free(fn);
+					ast_debug(3, "File %s format is not compatible with the channel\n", fn);
 					continue;	/* not a supported format */
 				}
 				if ( (bfile = fopen(fn, "r")) == NULL) {
-					ast_free(fn);
+					ast_log(LOG_WARNING, "Failed to open file %s due to: %s\n", fn, strerror(errno));
 					continue;	/* cannot open file */
 				}
 				s = get_filestream(f, bfile);
 				if (!s) {
+					ast_log(LOG_WARNING, "Failed to open file %s due to: file stream creation failure\n", fn);
 					fclose(bfile);
-					ast_free(fn);	/* cannot allocate descriptor */
-					continue;
+					continue;	/* cannot allocate descriptor */
 				}
 				if (open_wrapper(s)) {
-					ast_free(fn);
 					ast_closestream(s);
 					continue;	/* cannot run open on file */
 				}
@@ -616,6 +692,7 @@ static int filehelper(const char *filename, const void *arg2, const char *fmt, c
 				s->fmt = f;
 				s->trans = NULL;
 				s->filename = NULL;
+				s->open_extension = ast_strdup(translate_extension(ext));
 				if (ast_format_get_type(s->fmt->format) == AST_MEDIA_TYPE_AUDIO) {
 					if (ast_channel_stream(chan))
 						ast_closestream(ast_channel_stream(chan));
@@ -625,7 +702,6 @@ static int filehelper(const char *filename, const void *arg2, const char *fmt, c
 						ast_closestream(ast_channel_vstream(chan));
 					ast_channel_vstream_set(chan, s);
 				}
-				ast_free(fn);
 				break;
 			}
 			switch (action) {
@@ -665,10 +741,15 @@ static int filehelper(const char *filename, const void *arg2, const char *fmt, c
 			default:
 				ast_log(LOG_WARNING, "Unknown helper %u\n", action);
 			}
-			ast_free(fn);
+		}
+
+		/* If we have successfully opened a file, we are done. */
+		if (action == ACTION_OPEN && res == 1) {
+			break;
 		}
 	}
 	AST_RWLIST_UNLOCK(&formats);
+	ast_free(fn);
 	return res;
 }
 
@@ -680,6 +761,21 @@ static int is_absolute_path(const char *filename)
 static int is_remote_path(const char *filename)
 {
 	return strstr(filename, "://") ? 1 : 0;
+}
+
+/*!
+ * \brief Return the size of the buffer fileexists_core() needs for a file name.
+ * \param filename The file name, which may be a URI
+ * \param preflang The preferred language
+ *
+ * \note A URI is replaced by the path of its local copy in the media cache,
+ * whose length is unrelated to the URI's.
+ */
+static int fileexists_buflen(const char *filename, const char *preflang)
+{
+	int buflen = strlen(preflang) + strlen(filename) + 4;
+
+	return is_remote_path(filename) ? MAX(buflen, PATH_MAX) : buflen;
 }
 
 /*!
@@ -699,13 +795,13 @@ static int fileexists_test(const char *filename, const char *fmt, const char *la
 		return filehelper(buf, result_cap, NULL, ACTION_EXISTS);
 	}
 
-	if (ast_language_is_prefix && !is_absolute_path(filename)) { /* new layout */
+	if (!is_absolute_path(filename)) {
 		if (lang) {
 			snprintf(buf, buflen, "%s/%s", lang, filename);
 		} else {
 			snprintf(buf, buflen, "%s", filename);
 		}
-	} else { /* old layout */
+	} else {
 		strcpy(buf, filename);	/* first copy the full string */
 		if (lang) {
 			/* insert the language and suffix if needed */
@@ -729,7 +825,7 @@ static int fileexists_test(const char *filename, const char *fmt, const char *la
  *
  * \param filename Name of the file.
  * \param fmt Format to look for the file in. OPTIONAL
- * \param preflang The perfered language
+ * \param preflang The preferred language
  * \param buf Returns the matching filename
  * \param buflen Size of the buf
  * \param result_cap OPTIONAL format capabilities result structure
@@ -787,13 +883,8 @@ static int fileexists_core(const char *filename, const char *fmt, const char *pr
 	return 0;
 }
 
-struct ast_filestream *ast_openstream(struct ast_channel *chan, const char *filename, const char *preflang)
-{
-	return ast_openstream_full(chan, filename, preflang, 0);
-}
-
-struct ast_filestream *ast_openstream_full(struct ast_channel *chan,
-	const char *filename, const char *preflang, int asis)
+static struct ast_filestream *openstream_internal(struct ast_channel *chan,
+	const char *filename, const char *preflang, int asis, int quiet)
 {
 	/*
 	 * Use fileexists_core() to find a file in a compatible
@@ -813,7 +904,7 @@ struct ast_filestream *ast_openstream_full(struct ast_channel *chan,
 	}
 	if (preflang == NULL)
 		preflang = "";
-	buflen = strlen(preflang) + strlen(filename) + 4;
+	buflen = fileexists_buflen(filename, preflang);
 	buf = ast_alloca(buflen);
 
 	if (!(file_fmt_cap = ast_format_cap_alloc(AST_FORMAT_CAP_FLAG_DEFAULT))) {
@@ -822,7 +913,9 @@ struct ast_filestream *ast_openstream_full(struct ast_channel *chan,
 	if (!fileexists_core(filename, NULL, preflang, buf, buflen, file_fmt_cap) ||
 		!ast_format_cap_has_type(file_fmt_cap, AST_MEDIA_TYPE_AUDIO)) {
 
-		ast_log(LOG_WARNING, "File %s does not exist in any format\n", filename);
+		if (!quiet) {
+			ast_log(LOG_WARNING, "File %s does not exist in any format\n", filename);
+		}
 		ao2_ref(file_fmt_cap, -1);
 		return NULL;
 	}
@@ -845,6 +938,17 @@ struct ast_filestream *ast_openstream_full(struct ast_channel *chan,
 	return NULL;
 }
 
+struct ast_filestream *ast_openstream(struct ast_channel *chan, const char *filename, const char *preflang)
+{
+	return openstream_internal(chan, filename, preflang, 0, 0);
+}
+
+struct ast_filestream *ast_openstream_full(struct ast_channel *chan,
+	const char *filename, const char *preflang, int asis)
+{
+	return openstream_internal(chan, filename, preflang, asis, 0);
+}
+
 struct ast_filestream *ast_openvstream(struct ast_channel *chan,
 	const char *filename, const char *preflang)
 {
@@ -859,7 +963,7 @@ struct ast_filestream *ast_openvstream(struct ast_channel *chan,
 	if (preflang == NULL) {
 		preflang = "";
 	}
-	buflen = strlen(preflang) + strlen(filename) + 4;
+	buflen = fileexists_buflen(filename, preflang);
 	buf = ast_alloca(buflen);
 
 	ast_channel_lock(chan);
@@ -1133,7 +1237,7 @@ int ast_fileexists(const char *filename, const char *fmt, const char *preflang)
 
 	if (preflang == NULL)
 		preflang = "";
-	buflen = strlen(preflang) + strlen(filename) + 4;	/* room for everything */
+	buflen = fileexists_buflen(filename, preflang);
 	buf = ast_alloca(buflen);
 	return fileexists_core(filename, fmt, preflang, buf, buflen, NULL) ? 1 : 0;
 }
@@ -1293,6 +1397,7 @@ int ast_file_read_dirs(const char *dir_name, ast_file_on_file on_file, void *obj
 int ast_streamfile(struct ast_channel *chan, const char *filename,
 	const char *preflang)
 {
+	struct ast_json * cel_event = NULL;
 	struct ast_filestream *fs = NULL;
 	struct ast_filestream *vfs = NULL;
 	off_t pos;
@@ -1307,7 +1412,7 @@ int ast_streamfile(struct ast_channel *chan, const char *filename,
 	if (ast_opt_sounds_search_custom && !is_absolute_path(filename)) {
 		memset(custom_filename, 0, sizeof(custom_filename));
 		snprintf(custom_filename, sizeof(custom_filename), "custom/%s", filename);
-		fs = ast_openstream(chan, custom_filename, preflang);
+		fs = openstream_internal(chan, custom_filename, preflang, 0, 1); /* open stream, do not warn for missing files */
 		if (fs) {
 			tmp_filename = custom_filename;
 			ast_debug(3, "Found file %s in custom directory\n", filename);
@@ -1319,8 +1424,8 @@ int ast_streamfile(struct ast_channel *chan, const char *filename,
 		if (!fs) {
 			struct ast_str *codec_buf = ast_str_alloca(AST_FORMAT_CAP_NAMES_LEN);
 			ast_channel_lock(chan);
-			ast_log(LOG_WARNING, "Unable to open %s (format %s): %s\n",
-					filename, ast_format_cap_get_names(ast_channel_nativeformats(chan), &codec_buf), strerror(errno));
+			ast_log(LOG_WARNING, "Unable to open %s (format %s)\n",
+					filename, ast_format_cap_get_names(ast_channel_nativeformats(chan), &codec_buf));
 			ast_channel_unlock(chan);
 			return -1;
 		}
@@ -1359,9 +1464,23 @@ int ast_streamfile(struct ast_channel *chan, const char *filename,
 	if (!res && vfs)
 		res = ast_playstream(vfs);
 
+	cel_event = ast_json_pack("{ s: s, s: {s: s, s: s, s: s}}",
+		"event", "FILE_STREAM_BEGIN",
+		"extra",
+			"sound", tmp_filename,
+			"format", ast_format_get_name(ast_channel_writeformat(chan)),
+			"language", preflang ? preflang : "default"
+	);
+	if (cel_event) {
+		ast_cel_publish_event(chan, AST_CEL_STREAM_BEGIN, cel_event);
+	} else {
+		ast_log(LOG_WARNING, "Unable to build extradata for sound file STREAM_BEGIN event on channel %s", ast_channel_name(chan));
+	}
+	ast_json_unref(cel_event);
+
 	if (VERBOSITY_ATLEAST(3)) {
 		ast_channel_lock(chan);
-		ast_verb(3, "<%s> Playing '%s.%s' (language '%s')\n", ast_channel_name(chan), tmp_filename, ast_format_get_name(ast_channel_writeformat(chan)), preflang ? preflang : "default");
+		ast_verb(3, "<%s> Playing '%s' (format '%s', language '%s')\n", ast_channel_name(chan), tmp_filename, S_OR(fs->open_extension, "unknown"), preflang ? preflang : "default");
 		ast_channel_unlock(chan);
 	}
 
@@ -1752,6 +1871,7 @@ static int waitstream_core(struct ast_channel *c,
 					ast_frfree(fr);
 					ast_channel_clear_flag(c, AST_FLAG_END_DTMF_ONLY);
 					return -1;
+				case AST_CONTROL_PROGRESS:
 				case AST_CONTROL_RINGING:
 				case AST_CONTROL_ANSWER:
 				case AST_CONTROL_VIDUPDATE:

@@ -36,16 +36,12 @@
  * \ref amiconf
  */
 
-/*! \li \ref manager.c uses the configuration file \ref manager.conf and \ref users.conf
+/*! \li \ref manager.c uses the configuration file \ref manager.conf
  * \addtogroup configuration_file
  */
 
 /*! \page manager.conf manager.conf
  * \verbinclude manager.conf.sample
- */
-
-/*! \page users.conf users.conf
- * \verbinclude users.conf.sample
  */
 
 /*** MODULEINFO
@@ -96,1435 +92,13 @@
 #include "asterisk/test.h"
 #include "asterisk/json.h"
 #include "asterisk/bridge.h"
+#include "asterisk/bridge_after.h"
 #include "asterisk/features_config.h"
 #include "asterisk/rtp_engine.h"
 #include "asterisk/format_cache.h"
 #include "asterisk/translate.h"
 #include "asterisk/taskprocessor.h"
 #include "asterisk/message.h"
-
-/*** DOCUMENTATION
-	<manager name="Ping" language="en_US">
-		<synopsis>
-			Keepalive command.
-		</synopsis>
-		<syntax>
-			<xi:include xpointer="xpointer(/docs/manager[@name='Login']/syntax/parameter[@name='ActionID'])" />
-		</syntax>
-		<description>
-			<para>A 'Ping' action will elicit a 'Pong' response. Used to keep the
-			manager connection open.</para>
-		</description>
-	</manager>
-	<manager name="Events" language="en_US">
-		<synopsis>
-			Control Event Flow.
-		</synopsis>
-		<syntax>
-			<xi:include xpointer="xpointer(/docs/manager[@name='Login']/syntax/parameter[@name='ActionID'])" />
-			<parameter name="EventMask" required="true">
-				<enumlist>
-					<enum name="on">
-						<para>If all events should be sent.</para>
-					</enum>
-					<enum name="off">
-						<para>If no events should be sent.</para>
-					</enum>
-					<enum name="system,call,log,...">
-						<para>To select which flags events should have to be sent.</para>
-					</enum>
-				</enumlist>
-			</parameter>
-		</syntax>
-		<description>
-			<para>Enable/Disable sending of events to this manager client.</para>
-		</description>
-	</manager>
-	<manager name="Logoff" language="en_US">
-		<synopsis>
-			Logoff Manager.
-		</synopsis>
-		<syntax>
-			<xi:include xpointer="xpointer(/docs/manager[@name='Login']/syntax/parameter[@name='ActionID'])" />
-		</syntax>
-		<description>
-			<para>Logoff the current manager session.</para>
-		</description>
-		<see-also>
-			<ref type="manager">Login</ref>
-		</see-also>
-	</manager>
-	<manager name="Login" language="en_US">
-		<synopsis>
-			Login Manager.
-		</synopsis>
-		<syntax>
-			<parameter name="ActionID">
-				<para>ActionID for this transaction. Will be returned.</para>
-			</parameter>
-			<parameter name="Username" required="true">
-				<para>Username to login with as specified in manager.conf.</para>
-			</parameter>
-			<parameter name="Secret">
-				<para>Secret to login with as specified in manager.conf.</para>
-			</parameter>
-		</syntax>
-		<description>
-			<para>Login Manager.</para>
-		</description>
-		<see-also>
-			<ref type="manager">Logoff</ref>
-		</see-also>
-	</manager>
-	<manager name="Challenge" language="en_US">
-		<synopsis>
-			Generate Challenge for MD5 Auth.
-		</synopsis>
-		<syntax>
-			<xi:include xpointer="xpointer(/docs/manager[@name='Login']/syntax/parameter[@name='ActionID'])" />
-			<parameter name="AuthType" required="true">
-				<para>Digest algorithm to use in the challenge. Valid values are:</para>
-				<enumlist>
-					<enum name="MD5" />
-				</enumlist>
-			</parameter>
-		</syntax>
-		<description>
-			<para>Generate a challenge for MD5 authentication.</para>
-		</description>
-	</manager>
-	<manager name="Hangup" language="en_US">
-		<synopsis>
-			Hangup channel.
-		</synopsis>
-		<syntax>
-			<xi:include xpointer="xpointer(/docs/manager[@name='Login']/syntax/parameter[@name='ActionID'])" />
-			<parameter name="Channel" required="true">
-				<para>The exact channel name to be hungup, or to use a regular expression, set this parameter to: /regex/</para>
-				<para>Example exact channel: SIP/provider-0000012a</para>
-				<para>Example regular expression: /^SIP/provider-.*$/</para>
-			</parameter>
-			<parameter name="Cause">
-				<para>Numeric hangup cause.</para>
-			</parameter>
-		</syntax>
-		<description>
-			<para>Hangup a channel.</para>
-		</description>
-	</manager>
-	<manager name="Status" language="en_US">
-		<synopsis>
-			List channel status.
-		</synopsis>
-		<syntax>
-			<xi:include xpointer="xpointer(/docs/manager[@name='Login']/syntax/parameter[@name='ActionID'])" />
-			<parameter name="Channel" required="false">
-				<para>The name of the channel to query for status.</para>
-			</parameter>
-			<parameter name="Variables">
-				<para>Comma <literal>,</literal> separated list of variable to include.</para>
-			</parameter>
-			<parameter name="AllVariables">
-				<para>If set to "true", the Status event will include all channel variables for
-				the requested channel(s).</para>
-				<enumlist>
-					<enum name="true"/>
-					<enum name="false"/>
-				</enumlist>
-			</parameter>
-		</syntax>
-		<description>
-			<para>Will return the status information of each channel along with the
-			value for the specified channel variables.</para>
-		</description>
-		<responses>
-			<list-elements>
-				<xi:include xpointer="xpointer(/docs/managerEvent[@name='Status'])" />
-			</list-elements>
-			<xi:include xpointer="xpointer(/docs/managerEvent[@name='StatusComplete'])" />
-		</responses>
-	</manager>
-	<managerEvent language="en_US" name="Status">
-		<managerEventInstance class="EVENT_FLAG_CALL">
-			<synopsis>Raised in response to a Status command.</synopsis>
-			<syntax>
-				<parameter name="ActionID" required="false"/>
-				<channel_snapshot/>
-				<parameter name="Type">
-					<para>Type of channel</para>
-				</parameter>
-				<parameter name="DNID">
-					<para>Dialed number identifier</para>
-				</parameter>
-				<parameter name="EffectiveConnectedLineNum">
-				</parameter>
-				<parameter name="EffectiveConnectedLineName">
-				</parameter>
-				<parameter name="TimeToHangup">
-					<para>Absolute lifetime of the channel</para>
-				</parameter>
-				<parameter name="BridgeID">
-					<para>Identifier of the bridge the channel is in, may be empty if not in one</para>
-				</parameter>
-				<parameter name="Application">
-					<para>Application currently executing on the channel</para>
-				</parameter>
-				<parameter name="Data">
-					<para>Data given to the currently executing channel</para>
-				</parameter>
-				<parameter name="Nativeformats">
-					<para>Media formats the connected party is willing to send or receive</para>
-				</parameter>
-				<parameter name="Readformat">
-					<para>Media formats that frames from the channel are received in</para>
-				</parameter>
-				<parameter name="Readtrans">
-					<para>Translation path for media received in native formats</para>
-				</parameter>
-				<parameter name="Writeformat">
-					<para>Media formats that frames to the channel are accepted in</para>
-				</parameter>
-				<parameter name="Writetrans">
-					<para>Translation path for media sent to the connected party</para>
-				</parameter>
-				<parameter name="Callgroup">
-					<para>Configured call group on the channel</para>
-				</parameter>
-				<parameter name="Pickupgroup">
-					<para>Configured pickup group on the channel</para>
-				</parameter>
-				<parameter name="Seconds">
-					<para>Number of seconds the channel has been active</para>
-				</parameter>
-			</syntax>
-			<see-also>
-				<ref type="manager">Status</ref>
-			</see-also>
-		</managerEventInstance>
-	</managerEvent>
-	<managerEvent language="en_US" name="StatusComplete">
-		<managerEventInstance class="EVENT_FLAG_CALL">
-			<synopsis>Raised in response to a Status command.</synopsis>
-			<syntax>
-				<parameter name="Items">
-					<para>Number of Status events returned</para>
-				</parameter>
-			</syntax>
-			<see-also>
-				<ref type="manager">Status</ref>
-			</see-also>
-		</managerEventInstance>
-	</managerEvent>
-	<manager name="Setvar" language="en_US">
-		<synopsis>
-			Sets a channel variable or function value.
-		</synopsis>
-		<syntax>
-			<xi:include xpointer="xpointer(/docs/manager[@name='Login']/syntax/parameter[@name='ActionID'])" />
-			<parameter name="Channel">
-				<para>Channel to set variable for.</para>
-			</parameter>
-			<parameter name="Variable" required="true">
-				<para>Variable name, function or expression.</para>
-			</parameter>
-			<parameter name="Value" required="true">
-				<para>Variable or function value.</para>
-			</parameter>
-		</syntax>
-		<description>
-			<para>This command can be used to set the value of channel variables or dialplan
-			functions.</para>
-			<note>
-				<para>If a channel name is not provided then the variable is considered global.</para>
-			</note>
-		</description>
-		<see-also>
-			<ref type="manager">Getvar</ref>
-		</see-also>
-	</manager>
-	<manager name="Getvar" language="en_US">
-		<synopsis>
-			Gets a channel variable or function value.
-		</synopsis>
-		<syntax>
-			<xi:include xpointer="xpointer(/docs/manager[@name='Login']/syntax/parameter[@name='ActionID'])" />
-			<parameter name="Channel">
-				<para>Channel to read variable from.</para>
-			</parameter>
-			<parameter name="Variable" required="true">
-				<para>Variable name, function or expression.</para>
-			</parameter>
-		</syntax>
-		<description>
-			<para>Get the value of a channel variable or function return.</para>
-			<note>
-				<para>If a channel name is not provided then the variable is considered global.</para>
-			</note>
-		</description>
-		<see-also>
-			<ref type="manager">Setvar</ref>
-		</see-also>
-	</manager>
-	<manager name="GetConfig" language="en_US">
-		<synopsis>
-			Retrieve configuration.
-		</synopsis>
-		<syntax>
-			<xi:include xpointer="xpointer(/docs/manager[@name='Login']/syntax/parameter[@name='ActionID'])" />
-			<parameter name="Filename" required="true">
-				<para>Configuration filename (e.g. <filename>foo.conf</filename>).</para>
-			</parameter>
-			<parameter name="Category">
-				<para>Category in configuration file.</para>
-			</parameter>
-			<parameter name="Filter">
-				<para>A comma separated list of
-				<replaceable>name_regex</replaceable>=<replaceable>value_regex</replaceable>
-				expressions which will cause only categories whose variables match all expressions
-				to be considered.  The special variable name <literal>TEMPLATES</literal>
-				can be used to control whether templates are included.  Passing
-				<literal>include</literal> as the value will include templates
-				along with normal categories. Passing
-				<literal>restrict</literal> as the value will restrict the operation to
-				ONLY templates.  Not specifying a <literal>TEMPLATES</literal> expression
-				results in the default behavior which is to not include templates.</para>
-			</parameter>
-		</syntax>
-		<description>
-			<para>This action will dump the contents of a configuration
-			file by category and contents or optionally by specified category only.
-			In the case where a category name is non-unique, a filter may be specified
-			to match only categories with matching variable values.</para>
-		</description>
-		<see-also>
-			<ref type="manager">GetConfigJSON</ref>
-			<ref type="manager">UpdateConfig</ref>
-			<ref type="manager">CreateConfig</ref>
-			<ref type="manager">ListCategories</ref>
-		</see-also>
-	</manager>
-	<manager name="GetConfigJSON" language="en_US">
-		<synopsis>
-			Retrieve configuration (JSON format).
-		</synopsis>
-		<syntax>
-			<xi:include xpointer="xpointer(/docs/manager[@name='Login']/syntax/parameter[@name='ActionID'])" />
-			<parameter name="Filename" required="true">
-				<para>Configuration filename (e.g. <filename>foo.conf</filename>).</para>
-			</parameter>
-			<parameter name="Category">
-				<para>Category in configuration file.</para>
-			</parameter>
-			<parameter name="Filter">
-				<xi:include xpointer="xpointer(/docs/manager[@name='GetConfig']/syntax/parameter[@name='Filter']/para[1])" />
-			</parameter>
-		</syntax>
-		<description>
-			<para>This action will dump the contents of a configuration file by category
-			and contents in JSON format or optionally by specified category only.
-			This only makes sense to be used using rawman over the HTTP interface.
-			In the case where a category name is non-unique, a filter may be specified
-			to match only categories with matching variable values.</para>
-		</description>
-		<see-also>
-			<ref type="manager">GetConfig</ref>
-			<ref type="manager">UpdateConfig</ref>
-			<ref type="manager">CreateConfig</ref>
-			<ref type="manager">ListCategories</ref>
-		</see-also>
-	</manager>
-	<manager name="UpdateConfig" language="en_US">
-		<synopsis>
-			Update basic configuration.
-		</synopsis>
-		<syntax>
-			<xi:include xpointer="xpointer(/docs/manager[@name='Login']/syntax/parameter[@name='ActionID'])" />
-			<parameter name="SrcFilename" required="true">
-				<para>Configuration filename to read (e.g. <filename>foo.conf</filename>).</para>
-			</parameter>
-			<parameter name="DstFilename" required="true">
-				<para>Configuration filename to write (e.g. <filename>foo.conf</filename>)</para>
-			</parameter>
-			<parameter name="Reload">
-				<para>Whether or not a reload should take place (or name of specific module).</para>
-			</parameter>
-			<parameter name="PreserveEffectiveContext">
-				<para>Whether the effective category contents should be preserved on template change. Default is true (pre 13.2 behavior).</para>
-			</parameter>
-			<parameter name="Action-000000">
-				<para>Action to take.</para>
-				<para>0's represent 6 digit number beginning with 000000.</para>
-				<enumlist>
-					<enum name="NewCat" />
-					<enum name="RenameCat" />
-					<enum name="DelCat" />
-					<enum name="EmptyCat" />
-					<enum name="Update" />
-					<enum name="Delete" />
-					<enum name="Append" />
-					<enum name="Insert" />
-				</enumlist>
-			</parameter>
-			<parameter name="Cat-000000">
-				<para>Category to operate on.</para>
-				<xi:include xpointer="xpointer(/docs/manager[@name='UpdateConfig']/syntax/parameter[@name='Action-000000']/para[2])" />
-			</parameter>
-			<parameter name="Var-000000">
-				<para>Variable to work on.</para>
-				<xi:include xpointer="xpointer(/docs/manager[@name='UpdateConfig']/syntax/parameter[@name='Action-000000']/para[2])" />
-			</parameter>
-			<parameter name="Value-000000">
-				<para>Value to work on.</para>
-				<xi:include xpointer="xpointer(/docs/manager[@name='UpdateConfig']/syntax/parameter[@name='Action-000000']/para[2])" />
-			</parameter>
-			<parameter name="Match-000000">
-				<para>Extra match required to match line.</para>
-				<xi:include xpointer="xpointer(/docs/manager[@name='UpdateConfig']/syntax/parameter[@name='Action-000000']/para[2])" />
-			</parameter>
-			<parameter name="Line-000000">
-				<para>Line in category to operate on (used with delete and insert actions).</para>
-				<xi:include xpointer="xpointer(/docs/manager[@name='UpdateConfig']/syntax/parameter[@name='Action-000000']/para[2])" />
-			</parameter>
-			<parameter name="Options-000000">
-				<para>A comma separated list of action-specific options.</para>
-					<enumlist>
-						<enum name="NewCat"><para>One or more of the following... </para>
-							<enumlist>
-								<enum name="allowdups"><para>Allow duplicate category names.</para></enum>
-								<enum name="template"><para>This category is a template.</para></enum>
-								<enum name="inherit=&quot;template[,...]&quot;"><para>Templates from which to inherit.</para></enum>
-							</enumlist>
-						</enum>
-					</enumlist>
-					<para> </para>
-						<para>The following actions share the same options...</para>
-					<enumlist>
-						<enum name="RenameCat"/>
-						<enum name="DelCat"/>
-						<enum name="EmptyCat"/>
-						<enum name="Update"/>
-						<enum name="Delete"/>
-						<enum name="Append"/>
-						<enum name="Insert"><para> </para>
-							<enumlist>
-								<enum name="catfilter=&quot;&lt;expression&gt;[,...]&quot;"><para> </para>
-									<xi:include xpointer="xpointer(/docs/manager[@name='GetConfig']/syntax/parameter[@name='Filter']/para[1])" />
-									<para><literal>catfilter</literal> is most useful when a file
-									contains multiple categories with the same name and you wish to
-									operate on specific ones instead of all of them.</para>
-								</enum>
-							</enumlist>
-						</enum>
-					</enumlist>
-				<xi:include xpointer="xpointer(/docs/manager[@name='UpdateConfig']/syntax/parameter[@name='Action-000000']/para[2])" />
-			</parameter>
-		</syntax>
-		<description>
-			<para>This action will modify, create, or delete configuration elements
-			in Asterisk configuration files.</para>
-		</description>
-		<see-also>
-			<ref type="manager">GetConfig</ref>
-			<ref type="manager">GetConfigJSON</ref>
-			<ref type="manager">CreateConfig</ref>
-			<ref type="manager">ListCategories</ref>
-		</see-also>
-	</manager>
-	<manager name="CreateConfig" language="en_US">
-		<synopsis>
-			Creates an empty file in the configuration directory.
-		</synopsis>
-		<syntax>
-			<xi:include xpointer="xpointer(/docs/manager[@name='Login']/syntax/parameter[@name='ActionID'])" />
-			<parameter name="Filename" required="true">
-				<para>The configuration filename to create (e.g. <filename>foo.conf</filename>).</para>
-			</parameter>
-		</syntax>
-		<description>
-			<para>This action will create an empty file in the configuration
-			directory. This action is intended to be used before an UpdateConfig
-			action.</para>
-		</description>
-		<see-also>
-			<ref type="manager">GetConfig</ref>
-			<ref type="manager">GetConfigJSON</ref>
-			<ref type="manager">UpdateConfig</ref>
-			<ref type="manager">ListCategories</ref>
-		</see-also>
-	</manager>
-	<manager name="ListCategories" language="en_US">
-		<synopsis>
-			List categories in configuration file.
-		</synopsis>
-		<syntax>
-			<xi:include xpointer="xpointer(/docs/manager[@name='Login']/syntax/parameter[@name='ActionID'])" />
-			<parameter name="Filename" required="true">
-				<para>Configuration filename (e.g. <filename>foo.conf</filename>).</para>
-			</parameter>
-		</syntax>
-		<description>
-			<para>This action will dump the categories in a given file.</para>
-		</description>
-		<see-also>
-			<ref type="manager">GetConfig</ref>
-			<ref type="manager">GetConfigJSON</ref>
-			<ref type="manager">UpdateConfig</ref>
-			<ref type="manager">CreateConfig</ref>
-		</see-also>
-	</manager>
-	<manager name="Redirect" language="en_US">
-		<synopsis>
-			Redirect (transfer) a call.
-		</synopsis>
-		<syntax>
-			<xi:include xpointer="xpointer(/docs/manager[@name='Login']/syntax/parameter[@name='ActionID'])" />
-			<parameter name="Channel" required="true">
-				<para>Channel to redirect.</para>
-			</parameter>
-			<parameter name="ExtraChannel">
-				<para>Second call leg to transfer (optional).</para>
-			</parameter>
-			<parameter name="Exten" required="true">
-				<para>Extension to transfer to.</para>
-			</parameter>
-			<parameter name="ExtraExten">
-				<para>Extension to transfer extrachannel to (optional).</para>
-			</parameter>
-			<parameter name="Context" required="true">
-				<para>Context to transfer to.</para>
-			</parameter>
-			<parameter name="ExtraContext">
-				<para>Context to transfer extrachannel to (optional).</para>
-			</parameter>
-			<parameter name="Priority" required="true">
-				<para>Priority to transfer to.</para>
-			</parameter>
-			<parameter name="ExtraPriority">
-				<para>Priority to transfer extrachannel to (optional).</para>
-			</parameter>
-		</syntax>
-		<description>
-			<para>Redirect (transfer) a call.</para>
-		</description>
-		<see-also>
-			<ref type="manager">BlindTransfer</ref>
-		</see-also>
-	</manager>
-	<manager name="Atxfer" language="en_US">
-		<synopsis>
-			Attended transfer.
-		</synopsis>
-		<syntax>
-			<xi:include xpointer="xpointer(/docs/manager[@name='Login']/syntax/parameter[@name='ActionID'])" />
-			<parameter name="Channel" required="true">
-				<para>Transferer's channel.</para>
-			</parameter>
-			<parameter name="Exten" required="true">
-				<para>Extension to transfer to.</para>
-			</parameter>
-			<parameter name="Context">
-				<para>Context to transfer to.</para>
-			</parameter>
-		</syntax>
-		<description>
-			<para>Attended transfer.</para>
-		</description>
-		<see-also>
-			<ref type="managerEvent">AttendedTransfer</ref>
-		</see-also>
-	</manager>
-	<manager name="CancelAtxfer" language="en_US">
-		<since>
-			<version>13.18.0</version>
-			<version>14.7.0</version>
-			<version>15.1.0</version>
-			<version>16.0.0</version>
-		</since>
-		<synopsis>
-			Cancel an attended transfer.
-		</synopsis>
-		<syntax>
-			<xi:include xpointer="xpointer(/docs/manager[@name='Login']/syntax/parameter[@name='ActionID'])" />
-			<parameter name="Channel" required="true">
-				<para>The transferer channel.</para>
-			</parameter>
-		</syntax>
-		<description>
-			<para>Cancel an attended transfer. Note, this uses the configured cancel attended transfer
-			feature option (atxferabort) to cancel the transfer. If not available this action will fail.
-			</para>
-		</description>
-		<see-also>
-			<ref type="managerEvent">AttendedTransfer</ref>
-		</see-also>
-	</manager>
-	<manager name="Originate" language="en_US">
-		<synopsis>
-			Originate a call.
-		</synopsis>
-		<syntax>
-			<xi:include xpointer="xpointer(/docs/manager[@name='Login']/syntax/parameter[@name='ActionID'])" />
-			<parameter name="Channel" required="true">
-				<para>Channel name to call.</para>
-			</parameter>
-			<parameter name="Exten">
-				<para>Extension to use (requires <literal>Context</literal> and
-				<literal>Priority</literal>)</para>
-			</parameter>
-			<parameter name="Context">
-				<para>Context to use (requires <literal>Exten</literal> and
-				<literal>Priority</literal>)</para>
-			</parameter>
-			<parameter name="Priority">
-				<para>Priority to use (requires <literal>Exten</literal> and
-				<literal>Context</literal>)</para>
-			</parameter>
-			<parameter name="Application">
-				<para>Application to execute.</para>
-			</parameter>
-			<parameter name="Data">
-				<para>Data to use (requires <literal>Application</literal>).</para>
-			</parameter>
-			<parameter name="Timeout" default="30000">
-				<para>How long to wait for call to be answered (in ms.).</para>
-			</parameter>
-			<parameter name="CallerID">
-				<para>Caller ID to be set on the outgoing channel.</para>
-			</parameter>
-			<parameter name="Variable">
-				<para>Channel variable to set, multiple Variable: headers are allowed.</para>
-			</parameter>
-			<parameter name="Account">
-				<para>Account code.</para>
-			</parameter>
-			<parameter name="EarlyMedia">
-				<para>Set to <literal>true</literal> to force call bridge on early media..</para>
-			</parameter>
-			<parameter name="Async">
-				<para>Set to <literal>true</literal> for fast origination.</para>
-			</parameter>
-			<parameter name="Codecs">
-				<para>Comma-separated list of codecs to use for this call.</para>
-			</parameter>
-			<parameter name="ChannelId">
-				<para>Channel UniqueId to be set on the channel.</para>
-			</parameter>
-			<parameter name="OtherChannelId">
-				<para>Channel UniqueId to be set on the second local channel.</para>
-			</parameter>
-		</syntax>
-		<description>
-			<para>Generates an outgoing call to a
-			<replaceable>Extension</replaceable>/<replaceable>Context</replaceable>/<replaceable>Priority</replaceable>
-			or <replaceable>Application</replaceable>/<replaceable>Data</replaceable></para>
-		</description>
-		<see-also>
-			<ref type="managerEvent">OriginateResponse</ref>
-		</see-also>
-	</manager>
-	<managerEvent language="en_US" name="OriginateResponse">
-		<managerEventInstance class="EVENT_FLAG_CALL">
-			<synopsis>Raised in response to an Originate command.</synopsis>
-			<syntax>
-				<parameter name="ActionID" required="false"/>
-				<parameter name="Response">
-					<enumlist>
-						<enum name="Failure"/>
-						<enum name="Success"/>
-					</enumlist>
-				</parameter>
-				<parameter name="Channel"/>
-				<parameter name="Context"/>
-				<parameter name="Exten"/>
-				<parameter name="Application"/>
-				<parameter name="Data"/>
-				<parameter name="Reason"/>
-				<parameter name="Uniqueid"/>
-				<parameter name="CallerIDNum"/>
-				<parameter name="CallerIDName"/>
-			</syntax>
-			<see-also>
-				<ref type="manager">Originate</ref>
-			</see-also>
-		</managerEventInstance>
-	</managerEvent>
-	<manager name="Command" language="en_US">
-		<synopsis>
-			Execute Asterisk CLI Command.
-		</synopsis>
-		<syntax>
-			<xi:include xpointer="xpointer(/docs/manager[@name='Login']/syntax/parameter[@name='ActionID'])" />
-			<parameter name="Command" required="true">
-				<para>Asterisk CLI command to run.</para>
-			</parameter>
-		</syntax>
-		<description>
-			<para>Run a CLI command.</para>
-		</description>
-	</manager>
-	<manager name="ExtensionState" language="en_US">
-		<synopsis>
-			Check Extension Status.
-		</synopsis>
-		<syntax>
-			<xi:include xpointer="xpointer(/docs/manager[@name='Login']/syntax/parameter[@name='ActionID'])" />
-			<parameter name="Exten" required="true">
-				<para>Extension to check state on.</para>
-			</parameter>
-			<parameter name="Context" required="true">
-				<para>Context for extension.</para>
-			</parameter>
-		</syntax>
-		<description>
-			<para>Report the extension state for given extension. If the extension has a hint,
-			will use devicestate to check the status of the device connected to the extension.</para>
-			<para>Will return an <literal>Extension Status</literal> message. The response will include
-			the hint for the extension and the status.</para>
-		</description>
-		<see-also>
-			<ref type="managerEvent">ExtensionStatus</ref>
-		</see-also>
-	</manager>
-	<manager name="PresenceState" language="en_US">
-		<synopsis>
-			Check Presence State
-		</synopsis>
-		<syntax>
-			<xi:include xpointer="xpointer(/docs/manager[@name='Login']/syntax/parameter[@name='ActionID'])" />
-			<parameter name="Provider" required="true">
-				<para>Presence Provider to check the state of</para>
-			</parameter>
-		</syntax>
-		<description>
-			<para>Report the presence state for the given presence provider.</para>
-			<para>Will return a <literal>Presence State</literal> message. The response will include the
-			presence state and, if set, a presence subtype and custom message.</para>
-		</description>
-		<see-also>
-			<ref type="managerEvent">PresenceStatus</ref>
-		</see-also>
-	</manager>
-	<manager name="AbsoluteTimeout" language="en_US">
-		<synopsis>
-			Set absolute timeout.
-		</synopsis>
-		<syntax>
-			<xi:include xpointer="xpointer(/docs/manager[@name='Login']/syntax/parameter[@name='ActionID'])" />
-			<parameter name="Channel" required="true">
-				<para>Channel name to hangup.</para>
-			</parameter>
-			<parameter name="Timeout" required="true">
-				<para>Maximum duration of the call (sec).</para>
-			</parameter>
-		</syntax>
-		<description>
-			<para>Hangup a channel after a certain time. Acknowledges set time with
-			<literal>Timeout Set</literal> message.</para>
-		</description>
-	</manager>
-	<manager name="MailboxStatus" language="en_US">
-		<synopsis>
-			Check mailbox.
-		</synopsis>
-		<syntax>
-			<xi:include xpointer="xpointer(/docs/manager[@name='Login']/syntax/parameter[@name='ActionID'])" />
-			<parameter name="Mailbox" required="true">
-				<para>Full mailbox ID <replaceable>mailbox</replaceable>@<replaceable>vm-context</replaceable>.</para>
-			</parameter>
-		</syntax>
-		<description>
-			<para>Checks a voicemail account for status.</para>
-			<para>Returns whether there are messages waiting.</para>
-			<para>Message: Mailbox Status.</para>
-			<para>Mailbox: <replaceable>mailboxid</replaceable>.</para>
-			<para>Waiting: <literal>0</literal> if messages waiting, <literal>1</literal>
-			if no messages waiting.</para>
-		</description>
-		<see-also>
-			<ref type="manager">MailboxCount</ref>
-		</see-also>
-	</manager>
-	<manager name="MailboxCount" language="en_US">
-		<synopsis>
-			Check Mailbox Message Count.
-		</synopsis>
-		<syntax>
-			<xi:include xpointer="xpointer(/docs/manager[@name='Login']/syntax/parameter[@name='ActionID'])" />
-			<parameter name="Mailbox" required="true">
-				<para>Full mailbox ID <replaceable>mailbox</replaceable>@<replaceable>vm-context</replaceable>.</para>
-			</parameter>
-		</syntax>
-		<description>
-			<para>Checks a voicemail account for new messages.</para>
-			<para>Returns number of urgent, new and old messages.</para>
-			<para>Message: Mailbox Message Count</para>
-			<para>Mailbox: <replaceable>mailboxid</replaceable></para>
-			<para>UrgentMessages: <replaceable>count</replaceable></para>
-			<para>NewMessages: <replaceable>count</replaceable></para>
-			<para>OldMessages: <replaceable>count</replaceable></para>
-		</description>
-		<see-also>
-			<ref type="manager">MailboxStatus</ref>
-		</see-also>
-	</manager>
-	<manager name="ListCommands" language="en_US">
-		<synopsis>
-			List available manager commands.
-		</synopsis>
-		<syntax>
-			<xi:include xpointer="xpointer(/docs/manager[@name='Login']/syntax/parameter[@name='ActionID'])" />
-		</syntax>
-		<description>
-			<para>Returns the action name and synopsis for every action that
-			is available to the user.</para>
-		</description>
-	</manager>
-	<manager name="SendText" language="en_US">
-		<synopsis>
-			Sends a text message to channel. A content type	can be optionally specified. If not set
-			it is set to an empty string allowing a custom handler to default it as it sees fit.
-		</synopsis>
-		<syntax>
-			<xi:include xpointer="xpointer(/docs/manager[@name='Login']/syntax/parameter[@name='ActionID'])" />
-			<parameter name="Channel" required="true">
-				<para>Channel to send message to.</para>
-			</parameter>
-			<parameter name="Message" required="true">
-				<para>Message to send.</para>
-			</parameter>
-			<parameter name="Content-Type" required="false" default="">
-				<para>The type of content in the message</para>
-			</parameter>
-		</syntax>
-		<description>
-			<para>Sends A Text Message to a channel while in a call.</para>
-		</description>
-		<see-also>
-			<ref type="application">SendText</ref>
-		</see-also>
-	</manager>
-	<manager name="UserEvent" language="en_US">
-		<synopsis>
-			Send an arbitrary event.
-		</synopsis>
-		<syntax>
-			<xi:include xpointer="xpointer(/docs/manager[@name='Login']/syntax/parameter[@name='ActionID'])" />
-			<parameter name="UserEvent" required="true">
-				<para>Event string to send.</para>
-			</parameter>
-			<parameter name="Header1">
-				<para>Content1.</para>
-			</parameter>
-			<parameter name="HeaderN">
-				<para>ContentN.</para>
-			</parameter>
-		</syntax>
-		<description>
-			<para>Send an event to manager sessions.</para>
-		</description>
-		<see-also>
-			<ref type="managerEvent">UserEvent</ref>
-			<ref type="application">UserEvent</ref>
-		</see-also>
-	</manager>
-	<manager name="WaitEvent" language="en_US">
-		<synopsis>
-			Wait for an event to occur.
-		</synopsis>
-		<syntax>
-			<xi:include xpointer="xpointer(/docs/manager[@name='Login']/syntax/parameter[@name='ActionID'])" />
-			<parameter name="Timeout" required="true">
-				<para>Maximum time (in seconds) to wait for events, <literal>-1</literal> means forever.</para>
-			</parameter>
-		</syntax>
-		<description>
-			<para>This action will elicit a <literal>Success</literal> response. Whenever
-			a manager event is queued. Once WaitEvent has been called on an HTTP manager
-			session, events will be generated and queued.</para>
-		</description>
-	</manager>
-	<manager name="CoreSettings" language="en_US">
-		<synopsis>
-			Show PBX core settings (version etc).
-		</synopsis>
-		<syntax>
-			<xi:include xpointer="xpointer(/docs/manager[@name='Login']/syntax/parameter[@name='ActionID'])" />
-		</syntax>
-		<description>
-			<para>Query for Core PBX settings.</para>
-		</description>
-	</manager>
-	<manager name="CoreStatus" language="en_US">
-		<synopsis>
-			Show PBX core status variables.
-		</synopsis>
-		<syntax>
-			<xi:include xpointer="xpointer(/docs/manager[@name='Login']/syntax/parameter[@name='ActionID'])" />
-		</syntax>
-		<description>
-			<para>Query for Core PBX status.</para>
-		</description>
-	</manager>
-	<manager name="Reload" language="en_US">
-		<synopsis>
-			Send a reload event.
-		</synopsis>
-		<syntax>
-			<xi:include xpointer="xpointer(/docs/manager[@name='Login']/syntax/parameter[@name='ActionID'])" />
-			<parameter name="Module">
-				<para>Name of the module to reload.</para>
-			</parameter>
-		</syntax>
-		<description>
-			<para>Send a reload event.</para>
-		</description>
-		<see-also>
-			<ref type="manager">ModuleLoad</ref>
-		</see-also>
-	</manager>
-	<managerEvent language="en_US" name="CoreShowChannel">
-		<managerEventInstance class="EVENT_FLAG_CALL">
-			<synopsis>Raised in response to a CoreShowChannels command.</synopsis>
-			<syntax>
-				<xi:include xpointer="xpointer(/docs/manager[@name='Login']/syntax/parameter[@name='ActionID'])" />
-				<channel_snapshot/>
-				<parameter name="BridgeId">
-					<para>Identifier of the bridge the channel is in, may be empty if not in one</para>
-				</parameter>
-				<parameter name="Application">
-					<para>Application currently executing on the channel</para>
-				</parameter>
-				<parameter name="ApplicationData">
-					<para>Data given to the currently executing application</para>
-				</parameter>
-				<parameter name="Duration">
-					<para>The amount of time the channel has existed</para>
-				</parameter>
-			</syntax>
-			<see-also>
-				<ref type="manager">CoreShowChannels</ref>
-				<ref type="managerEvent">CoreShowChannelsComplete</ref>
-			</see-also>
-		</managerEventInstance>
-	</managerEvent>
-	<managerEvent language="en_US" name="CoreShowChannelsComplete">
-		<managerEventInstance class="EVENT_FLAG_CALL">
-			<synopsis>Raised at the end of the CoreShowChannel list produced by the CoreShowChannels command.</synopsis>
-			<syntax>
-				<xi:include xpointer="xpointer(/docs/manager[@name='Login']/syntax/parameter[@name='ActionID'])" />
-				<parameter name="EventList">
-					<para>Conveys the status of the command reponse list</para>
-				</parameter>
-				<parameter name="ListItems">
-					<para>The total number of list items produced</para>
-				</parameter>
-			</syntax>
-			<see-also>
-				<ref type="manager">CoreShowChannels</ref>
-				<ref type="managerEvent">CoreShowChannel</ref>
-			</see-also>
-		</managerEventInstance>
-	</managerEvent>
-	<manager name="CoreShowChannels" language="en_US">
-		<synopsis>
-			List currently active channels.
-		</synopsis>
-		<syntax>
-			<xi:include xpointer="xpointer(/docs/manager[@name='Login']/syntax/parameter[@name='ActionID'])" />
-		</syntax>
-		<description>
-			<para>List currently defined channels and some information about them.</para>
-		</description>
-		<responses>
-			<list-elements>
-				<xi:include xpointer="xpointer(/docs/managerEvent[@name='CoreShowChannel'])" />
-			</list-elements>
-			<xi:include xpointer="xpointer(/docs/managerEvent[@name='CoreShowChannelsComplete'])" />
-		</responses>
-	</manager>
-	<managerEvent language="en_US" name="CoreShowChannelMapComplete">
-		<managerEventInstance class="EVENT_FLAG_CALL">
-			<synopsis>Raised at the end of the CoreShowChannelMap list produced by the CoreShowChannelMap command.</synopsis>
-			<syntax>
-				<parameter name="EventList">
-					<para>Conveys the status of the command response list</para>
-				</parameter>
-				<parameter name="ListItems">
-					<para>The total number of list items produced</para>
-				</parameter>
-			</syntax>
-		</managerEventInstance>
-	</managerEvent>
-	<manager name="CoreShowChannelMap" language="en_US">
-		<synopsis>
-			List all channels connected to the specified channel.
-		</synopsis>
-		<syntax>
-			<parameter name="Channel">
-				<para>The channel to get the mapping for. Requires a channel name.</para>
-			</parameter>
-		</syntax>
-		<description>
-			<para>List all channels currently connected to the specified channel. This can be any channel, including
-			Local channels, and Local channels will be followed through to their other half.</para>
-		</description>
-	</manager>
-	<manager name="LoggerRotate" language="en_US">
-		<synopsis>
-			Reload and rotate the Asterisk logger.
-		</synopsis>
-		<syntax>
-			<xi:include xpointer="xpointer(/docs/manager[@name='Login']/syntax/parameter[@name='ActionID'])" />
-		</syntax>
-		<description>
-			<para>Reload and rotate the logger. Analogous to the CLI command 'logger rotate'.</para>
-		</description>
-	</manager>
-	<manager name="ModuleLoad" language="en_US">
-		<synopsis>
-			Module management.
-		</synopsis>
-		<syntax>
-			<xi:include xpointer="xpointer(/docs/manager[@name='Login']/syntax/parameter[@name='ActionID'])" />
-			<parameter name="Module">
-				<para>Asterisk module name (including .so extension) or subsystem identifier:</para>
-				<enumlist>
-					<enum name="cdr" />
-					<enum name="dnsmgr" />
-					<enum name="extconfig" />
-					<enum name="enum" />
-					<enum name="acl" />
-					<enum name="manager" />
-					<enum name="http" />
-					<enum name="logger" />
-					<enum name="features" />
-					<enum name="dsp" />
-					<enum name="udptl" />
-					<enum name="indications" />
-					<enum name="cel" />
-					<enum name="plc" />
-				</enumlist>
-			</parameter>
-			<parameter name="LoadType" required="true">
-				<para>The operation to be done on module. Subsystem identifiers may only
-				be reloaded.</para>
-				<enumlist>
-					<enum name="load" />
-					<enum name="unload" />
-					<enum name="reload" />
-				</enumlist>
-				<para>If no module is specified for a <literal>reload</literal> loadtype,
-				all modules are reloaded.</para>
-			</parameter>
-		</syntax>
-		<description>
-			<para>Loads, unloads or reloads an Asterisk module in a running system.</para>
-		</description>
-		<see-also>
-			<ref type="manager">Reload</ref>
-			<ref type="manager">ModuleCheck</ref>
-		</see-also>
-	</manager>
-	<manager name="ModuleCheck" language="en_US">
-		<synopsis>
-			Check if module is loaded.
-		</synopsis>
-		<syntax>
-			<xi:include xpointer="xpointer(/docs/manager[@name='Login']/syntax/parameter[@name='ActionID'])" />
-			<parameter name="Module" required="true">
-				<para>Asterisk module name (not including extension).</para>
-			</parameter>
-		</syntax>
-		<description>
-			<para>Checks if Asterisk module is loaded. Will return Success/Failure.
-			An empty Version header is also returned (which doesn't contain
-			the module revision number).</para>
-		</description>
-		<see-also>
-			<ref type="manager">ModuleLoad</ref>
-		</see-also>
-	</manager>
-	<manager name="AOCMessage" language="en_US">
-		<synopsis>
-			Generate an Advice of Charge message on a channel.
-		</synopsis>
-		<syntax>
-			<xi:include xpointer="xpointer(/docs/manager[@name='Login']/syntax/parameter[@name='ActionID'])" />
-			<parameter name="Channel">
-				<para>Channel name to generate the AOC message on.
-				This value is required unless ChannelPrefix is given.</para>
-			</parameter>
-			<parameter name="ChannelPrefix">
-				<para>Partial channel prefix.  By using this option one can match the beginning part
-				of a channel name without having to put the entire name in.  For example
-				if a channel name is SIP/snom-00000001 and this value is set to SIP/snom, then
-				that channel matches and the message will be sent.  Note however that only
-				the first matched channel has the message sent on it. </para>
-			</parameter>
-			<parameter name="MsgType" required="true">
-				<para>Defines what type of AOC message to create, AOC-S, AOC-D or AOC-E</para>
-				<enumlist>
-					<enum name="S" />
-					<enum name="D" />
-					<enum name="E" />
-				</enumlist>
-			</parameter>
-			<parameter name="ChargeType">
-				<para>Defines what kind of charge this message represents for AOC-D and AOC-E.</para>
-				<enumlist>
-					<enum name="NA" />
-					<enum name="FREE" />
-					<enum name="Currency" />
-					<enum name="Unit" />
-				</enumlist>
-			</parameter>
-			<parameter name="UnitAmount(0)">
-				<para>This represents the amount of units charged. The ETSI AOC standard specifies that
-				this value along with the optional UnitType value are entries in a list.  To accommodate this
-				these values take an index value starting at 0 which can be used to generate this list of
-				unit entries.  For Example, If two unit entires were required this could be achieved by setting the
-				paramter UnitAmount(0)=1234 and UnitAmount(1)=5678.  Note that UnitAmount at index 0 is
-				required when ChargeType=Unit, all other entries in the list are optional.
-				</para>
-			</parameter>
-			<parameter name="UnitType(0)">
-				<para>Defines the type of unit.  ETSI AOC standard specifies this as an integer
-				value between 1 and 16, but this value is left open to accept any positive
-				integer.  Like the UnitAmount parameter, this value represents a list entry
-				and has an index parameter that starts at 0.
-				</para>
-			</parameter>
-			<parameter name="CurrencyName">
-				<para>Specifies the currency's name.  Note that this value is truncated after 10 characters.</para>
-			</parameter>
-			<parameter name="CurrencyAmount">
-				<para>Specifies the charge unit amount as a positive integer.
-				This value is required when ChargeType==Currency (AOC-D or AOC-E) or
-				RateType==Duration/Flat/Volume (AOC-S).</para>
-			</parameter>
-			<parameter name="CurrencyMultiplier">
-				<para>Specifies the currency multiplier.
-				This value is required when CurrencyAmount is given.</para>
-				<enumlist>
-					<enum name="OneThousandth" />
-					<enum name="OneHundredth" />
-					<enum name="OneTenth" />
-					<enum name="One" />
-					<enum name="Ten" />
-					<enum name="Hundred" />
-					<enum name="Thousand" />
-				</enumlist>
-			</parameter>
-			<parameter name="TotalType" default="Total">
-				<para>Defines what kind of AOC-D total is represented.</para>
-				<enumlist>
-					<enum name="Total" />
-					<enum name="SubTotal" />
-				</enumlist>
-			</parameter>
-			<parameter name="AOCBillingId">
-				<para>Represents a billing ID associated with an AOC-D or AOC-E message. Note
-				that only the first 3 items of the enum are valid AOC-D billing IDs</para>
-				<enumlist>
-					<enum name="Normal" />
-					<enum name="ReverseCharge" />
-					<enum name="CreditCard" />
-					<enum name="CallFwdUnconditional" />
-					<enum name="CallFwdBusy" />
-					<enum name="CallFwdNoReply" />
-					<enum name="CallDeflection" />
-					<enum name="CallTransfer" />
-				</enumlist>
-			</parameter>
-			<parameter name="ChargingAssociationId">
-				<para>Charging association identifier.  This is optional for AOC-E and can be
-				set to any value between -32768 and 32767</para>
-			</parameter>
-			<parameter name="ChargingAssociationNumber">
-				<para>Represents the charging association party number.  This value is optional
-				for AOC-E.</para>
-			</parameter>
-			<parameter name="ChargingAssociationPlan">
-				<para>Integer representing the charging plan associated with the ChargingAssociationNumber.
-				The value is bits 7 through 1 of the Q.931 octet containing the type-of-number and
-				numbering-plan-identification fields.</para>
-			</parameter>
-			<parameter name="ChargedItem">
-				<para>Defines what part of the call is charged in AOC-S. Usually this is set to
-				BasicCommunication, which refers to the time after the call is answered, but establishment
-				(CallAttempt) or successful establishment (CallSetup) of a call can also be used.
-				Other options are available, but these generally do not carry enough information to actually
-				calculate the price of a call.
-				It is possible to have multiple ChargedItem entries for a single call -- for example to
-				charge for both the establishment of the call and the actual call. In this case, each
-				ChargedItem is described by a ChargedItem: header and all other headers that follow it up to
-				the next ChargedItem: header.</para>
-				<enumlist>
-					<enum name="NA" />
-					<enum name="SpecialArrangement" />
-					<enum name="BasicCommunication" />
-					<enum name="CallAttempt" />
-					<enum name="CallSetup" />
-					<enum name="UserUserInfo" />
-					<enum name="SupplementaryService" />
-				</enumlist>
-			</parameter>
-			<parameter name="RateType">
-				<para>Defines how an AOC-S ChargedItem is charged.
-				The Duration option is only available when ChargedItem==BasicCommunication.</para>
-				<enumlist>
-					<enum name="NA" />
-					<enum name="Free" />
-					<enum name="FreeFromBeginning" />
-					<enum name="Duration" />
-					<enum name="Flat" />
-					<enum name="Volume" />
-					<enum name="SpecialCode" />
-				</enumlist>
-			</parameter>
-			<parameter name="Time">
-				<para>Specifies a positive integer which is the amount of time is paid for by one
-				CurrencyAmount.
-				This value is required when RateType==Duration.</para>
-			</parameter>
-			<parameter name="TimeScale">
-				<para>Specifies the time multiplier.
-				This value is required when Time is given.</para>
-				<enumlist>
-					<enum name="OneHundredthSecond" />
-					<enum name="OneTenthSecond" />
-					<enum name="Second" />
-					<enum name="TenSeconds" />
-					<enum name="Minute" />
-					<enum name="Hour" />
-					<enum name="Day" />
-				</enumlist>
-			</parameter>
-			<parameter name="Granularity">
-				<para>Specifies a positive integer which is the size of the charged time increments.
-				This value is optional when RateType==Duration and ChargingType==StepFunction.</para>
-			</parameter>
-			<parameter name="GranularityTimeScale">
-				<para>Specifies the granularity time multiplier.
-				This value is required when Granularity is given.</para>
-				<enumlist>
-					<enum name="OneHundredthSecond" />
-					<enum name="OneTenthSecond" />
-					<enum name="Second" />
-					<enum name="TenSeconds" />
-					<enum name="Minute" />
-					<enum name="Hour" />
-					<enum name="Day" />
-				</enumlist>
-			</parameter>
-			<parameter name="ChargingType">
-				<para>Specifies whether the charge increases continuously with time or in increments of
-				Time or, if provided, Granularity.
-				This value is required when RateType==Duration.</para>
-				<enumlist>
-					<enum name="ContinuousCharging" />
-					<enum name="StepFunction" />
-				</enumlist>
-			</parameter>
-			<parameter name="VolumeUnit">
-				<para>Specifies the quantity of which one unit is paid for by one CurrencyAmount.
-				This value is required when RateType==Volume.</para>
-				<enumlist>
-					<enum name="Octet" />
-					<enum name="Segment" />
-					<enum name="Message" />
-				</enumlist>
-			</parameter>
-			<parameter name="Code">
-				<para>Specifies the charging code, which can be set to a value between 1 and 10.
-				This value is required when ChargedItem==SpecialArrangement or RateType==SpecialCode.</para>
-			</parameter>
-		</syntax>
-		<description>
-			<para>Generates an AOC-S, AOC-D or AOC-E message on a channel.</para>
-		</description>
-		<see-also>
-			<ref type="managerEvent">AOC-S</ref>
-			<ref type="managerEvent">AOC-D</ref>
-			<ref type="managerEvent">AOC-E</ref>
-		</see-also>
-	</manager>
-	<function name="AMI_CLIENT" language="en_US">
-		<synopsis>
-			Checks attributes of manager accounts
-		</synopsis>
-		<syntax>
-			<parameter name="loginname" required="true">
-				<para>Login name, specified in manager.conf</para>
-			</parameter>
-			<parameter name="field" required="true">
-				<para>The manager account attribute to return</para>
-				<enumlist>
-					<enum name="sessions"><para>The number of sessions for this AMI account</para></enum>
-				</enumlist>
-			</parameter>
-		</syntax>
-		<description>
-			<para>
-				Currently, the only supported  parameter is "sessions" which will return the current number of
-				active sessions for this AMI account.
-			</para>
-		</description>
-	</function>
-	<manager name="Filter" language="en_US">
-		<synopsis>
-			Dynamically add filters for the current manager session.
-		</synopsis>
-		<syntax>
-			<xi:include xpointer="xpointer(/docs/manager[@name='Login']/syntax/parameter[@name='ActionID'])" />
-			<parameter name="Operation">
-				<enumlist>
-					<enum name="Add">
-						<para>Add a filter.</para>
-					</enum>
-				</enumlist>
-			</parameter>
-			<parameter name="Filter">
-				<para>Filters can be whitelist or blacklist</para>
-				<para>Example whitelist filter: "Event: Newchannel"</para>
-				<para>Example blacklist filter: "!Channel: DAHDI.*"</para>
-				<para>This filter option is used to whitelist or blacklist events per user to be
-				reported with regular expressions and are allowed if both the regex matches
-				and the user has read access as defined in manager.conf. Filters are assumed to be for whitelisting
-				unless preceeded by an exclamation point, which marks it as being black.
-				Evaluation of the filters is as follows:</para>
-				<para>- If no filters are configured all events are reported as normal.</para>
-				<para>- If there are white filters only: implied black all filter processed first, then white filters.</para>
-				<para>- If there are black filters only: implied white all filter processed first, then black filters.</para>
-				<para>- If there are both white and black filters: implied black all filter processed first, then white
-				filters, and lastly black filters.</para>
-			</parameter>
-		</syntax>
-		<description>
-			<para>The filters added are only used for the current session.
-			Once the connection is closed the filters are removed.</para>
-			<para>This comand requires the system permission because
-			this command can be used to create filters that may bypass
-			filters defined in manager.conf</para>
-		</description>
-	</manager>
-	<manager name="BlindTransfer" language="en_US">
-		<synopsis>
-			Blind transfer channel(s) to the given destination
-		</synopsis>
-		<syntax>
-			<parameter name="Channel" required="true">
-			</parameter>
-			<parameter name="Context">
-			</parameter>
-			<parameter name="Exten">
-			</parameter>
-		</syntax>
-		<description>
-			<para>Redirect all channels currently bridged to the specified channel to the specified destination.</para>
-		</description>
-		<see-also>
-			<ref type="manager">Redirect</ref>
-			<ref type="managerEvent">BlindTransfer</ref>
-		</see-also>
-	</manager>
-	<managerEvent name="ExtensionStatus" language="en_US">
-		<managerEventInstance class="EVENT_FLAG_CALL">
-			<synopsis>Raised when a hint changes due to a device state change.</synopsis>
-			<syntax>
-				<parameter name="Exten">
-					<para>Name of the extension.</para>
-				</parameter>
-				<parameter name="Context">
-					<para>Context that owns the extension.</para>
-				</parameter>
-				<parameter name="Hint">
-					<para>Hint set for the extension</para>
-				</parameter>
-				<parameter name="Status">
-					<para>Numerical value of the extension status. Extension
-					status is determined by the combined device state of all items
-					contained in the hint.</para>
-					<enumlist>
-						<enum name="-2">
-							<para>The extension was removed from the dialplan.</para>
-						</enum>
-						<enum name="-1">
-							<para>The extension's hint was removed from the dialplan.</para>
-						</enum>
-						<enum name="0">
-							<para><literal>Idle</literal> - Related device(s) are in an idle
-							state.</para>
-						</enum>
-						<enum name="1">
-							<para><literal>InUse</literal> - Related device(s) are in active
-							calls but may take more calls.</para>
-						</enum>
-						<enum name="2">
-							<para><literal>Busy</literal> - Related device(s) are in active
-							calls and may not take any more calls.</para>
-						</enum>
-						<enum name="4">
-							<para><literal>Unavailable</literal> - Related device(s) are
-							not reachable.</para>
-						</enum>
-						<enum name="8">
-							<para><literal>Ringing</literal> - Related device(s) are
-							currently ringing.</para>
-						</enum>
-						<enum name="9">
-							<para><literal>InUse&amp;Ringing</literal> - Related device(s)
-							are currently ringing and in active calls.</para>
-						</enum>
-						<enum name="16">
-							<para><literal>Hold</literal> - Related device(s) are
-							currently on hold.</para>
-						</enum>
-						<enum name="17">
-							<para><literal>InUse&amp;Hold</literal> - Related device(s)
-							are currently on hold and in active calls.</para>
-						</enum>
-					</enumlist>
-				</parameter>
-				<parameter name="StatusText">
-					<para>Text representation of <literal>Status</literal>.</para>
-					<enumlist>
-						<enum name="Idle" />
-						<enum name="InUse" />
-						<enum name="Busy" />
-						<enum name="Unavailable" />
-						<enum name="Ringing" />
-						<enum name="InUse&amp;Ringing" />
-						<enum name="Hold" />
-						<enum name="InUse&amp;Hold" />
-						<enum name="Unknown">
-							<para>Status does not match any of the above values.</para>
-						</enum>
-					</enumlist>
-				</parameter>
-			</syntax>
-			<see-also>
-				<ref type="manager">ExtensionState</ref>
-			</see-also>
-		</managerEventInstance>
-	</managerEvent>
-	<managerEvent name="PresenceStatus" language="en_US">
-		<managerEventInstance class="EVENT_FLAG_CALL">
-			<synopsis>Raised when a hint changes due to a presence state change.</synopsis>
-			<syntax>
-				<parameter name="Exten" />
-				<parameter name="Context" />
-				<parameter name="Hint" />
-				<parameter name="Status" />
-				<parameter name="Subtype" />
-				<parameter name="Message" />
-			</syntax>
-			<see-also>
-				<ref type="manager">PresenceState</ref>
-			</see-also>
-		</managerEventInstance>
-	</managerEvent>
- ***/
 
 /*! \addtogroup Group_AMI AMI functions
 */
@@ -1547,40 +121,30 @@ enum error_type {
 };
 
 enum add_filter_result {
-	FILTER_SUCCESS,
+	FILTER_SUCCESS = 0,
 	FILTER_ALLOC_FAILED,
 	FILTER_COMPILE_FAIL,
+	FILTER_FORMAT_ERROR,
 };
 
-/*!
- * Linked list of events.
- * Global events are appended to the list by append_event().
- * The usecount is the number of stored pointers to the element,
- * excluding the list pointers. So an element that is only in
- * the list has a usecount of 0, not 1.
+/*! \brief An AMI event message
  *
- * Clients have a pointer to the last event processed, and for each
- * of these clients we track the usecount of the elements.
- * If we have a pointer to an entry in the list, it is safe to navigate
- * it forward because elements will not be deleted, but only appended.
- * The worst that can happen is seeing the pointer still NULL.
- *
- * When the usecount of an element drops to 0, and the element is the
- * first in the list, we can remove it. Removal is done within the
- * main thread, which is woken up for the purpose.
- *
- * For simplicity of implementation, we make sure the list is never empty.
+ * Events are created as reference counted immutable objects. Each
+ * active session that should receive the event is given a pointer to
+ * the event with a reference. Once the reference reaches 0 the event
+ * is destroyed. These events are stored in a vector on each session
+ * so that each session does not need to allocate a linked list
+ * wrapper for each event. Instead the vector grows as needed with
+ * excess each time to reduce the number of overall reallocations.
  */
 struct eventqent {
-	int usecount;		/*!< # of clients who still need the event */
+	/*! \brief Category this event belongs to */
 	int category;
-	unsigned int seq;	/*!< sequence number */
-	struct timeval tv;  /*!< When event was allocated */
-	AST_RWLIST_ENTRY(eventqent) eq_next;
-	char eventdata[1];	/*!< really variable size, allocated by append_event() */
+	/*! \brief Hash of the name of the event */
+	int event_name_hash;
+	/*! \brief The contents of the AMI event message */
+	struct ast_str *message;
 };
-
-static AST_RWLIST_HEAD_STATIC(all_events, eventqent);
 
 static int displayconnects = 1;
 static int allowmultiplelogin = 1;
@@ -1650,6 +214,8 @@ static const struct {
 	{{ "restart", "gracefully", NULL }},
 };
 
+static struct eventqent *eventqent_alloc(const char *event_name, int category);
+
 static void acl_change_stasis_cb(void *data, struct stasis_subscription *sub, struct stasis_message *message);
 
 static void acl_change_stasis_subscribe(void)
@@ -1705,7 +271,8 @@ struct mansession_session {
 	struct ast_iostream *stream;	/*!< AMI stream */
 	int inuse;		/*!< number of HTTP sessions using this entry */
 	int needdestroy;	/*!< Whether an HTTP session should be destroyed */
-	pthread_t waiting_thread;	/*!< Sleeping thread using this descriptor */
+	ast_mutex_t http_thread_lock; /*!< Lock for protecting the HTTP thread waiting on this session */
+	pthread_t http_thread;	/*!< HTTP thread waiting on this session */
 	uint32_t managerid;	/*!< Unique manager identifier, 0 for AMI sessions */
 	time_t sessionstart;    /*!< Session start time */
 	struct timeval sessionstart_tv; /*!< Session start time */
@@ -1717,18 +284,19 @@ struct mansession_session {
 	int writeperm;		/*!< Authorization for writing */
 	char inbuf[1025];	/*!< Buffer -  we use the extra byte to add a '\\0' and simplify parsing */
 	int inlen;		/*!< number of buffered bytes */
-	struct ao2_container *whitefilters;	/*!< Manager event filters - white list */
-	struct ao2_container *blackfilters;	/*!< Manager event filters - black list */
+	struct ao2_container *includefilters;	/*!< Manager event filters - include list */
+	struct ao2_container *excludefilters;	/*!< Manager event filters - exclude list */
 	struct ast_variable *chanvars;  /*!< Channel variables to set for originate */
-	int send_events;	/*!<  XXX what ? */
-	struct eventqent *last_ev;	/*!< last event processed. */
+	int send_events;	/*!< Event categories to send to this session */
 	int writetimeout;	/*!< Timeout for ast_carefulwrite() */
 	time_t authstart;
-	int pending_event;         /*!< Pending events indicator in case when waiting_thread is NULL */
 	time_t noncetime;	/*!< Timer for nonce value expiration */
 	unsigned long oldnonce;	/*!< Stale nonce value */
 	unsigned long nc;	/*!< incremental  nonce counter */
-	ast_mutex_t notify_lock; /*!< Lock for notifying this session of events */
+	unsigned int kicked:1;	/*!< Flag set if session is forcibly kicked */
+	int alert_pipe[2]; /*!< Pipe for alerting this session */
+	AST_VECTOR(, struct eventqent *) pending_events; /*!< Queue of pending events to send */
+	ast_mutex_t pending_events_lock; /*!< Lock for pending events queue */
 	AST_LIST_HEAD_NOLOCK(mansession_datastores, ast_datastore) datastores; /*!< Data stores on the session */
 	AST_LIST_ENTRY(mansession_session) list;
 };
@@ -1771,8 +339,8 @@ struct ast_manager_user {
 	int displayconnects;		/*!< XXX unused */
 	int allowmultiplelogin; /*!< Per user option*/
 	int keep;			/*!< mark entries created on a reload */
-	struct ao2_container *whitefilters; /*!< Manager event filters - white list */
-	struct ao2_container *blackfilters; /*!< Manager event filters - black list */
+	struct ao2_container *includefilters; /*!< Manager event filters - include list */
+	struct ao2_container *excludefilters; /*!< Manager event filters - exclude list */
 	struct ast_acl_list *acl;       /*!< ACL setting */
 	char *a1_hash;			/*!< precalculated A1 for Digest auth */
 	struct ast_variable *chanvars;  /*!< Channel variables to set for originate */
@@ -1804,9 +372,41 @@ static int __attribute__((format(printf, 9, 0))) __manager_event_sessions(
 	const char *func,
 	const char *fmt,
 	...);
-static enum add_filter_result manager_add_filter(const char *filter_pattern, struct ao2_container *whitefilters, struct ao2_container *blackfilters);
 
-static int match_filter(struct mansession *s, char *eventdata);
+enum event_filter_match_type {
+	FILTER_MATCH_REGEX = 0,
+	FILTER_MATCH_EXACT,
+	FILTER_MATCH_STARTS_WITH,
+	FILTER_MATCH_ENDS_WITH,
+	FILTER_MATCH_CONTAINS,
+	FILTER_MATCH_NONE,
+};
+
+static char *match_type_names[] = {
+	[FILTER_MATCH_REGEX] = "regex",
+	[FILTER_MATCH_EXACT] = "exact",
+	[FILTER_MATCH_STARTS_WITH] = "starts_with",
+	[FILTER_MATCH_ENDS_WITH] = "ends_with",
+	[FILTER_MATCH_CONTAINS] = "contains",
+	[FILTER_MATCH_NONE] = "none",
+};
+
+struct event_filter_entry {
+	enum event_filter_match_type match_type;
+	regex_t *regex_filter;
+	char *string_filter;
+	char *event_name;
+	unsigned int event_name_hash;
+	char *header_name;
+	int is_excludefilter;
+};
+
+static enum add_filter_result manager_add_filter(const char *criteria,
+	const char *filter_pattern, struct ao2_container *includefilters,
+	struct ao2_container *excludefilters);
+
+static int should_send_event(struct ao2_container *includefilters,
+	struct ao2_container *excludefilters, struct eventqent *eqe);
 
 /*!
  * @{ \brief Define AMI message types.
@@ -1959,32 +559,27 @@ struct ast_str *ast_manager_str_from_json_object(struct ast_json *blob, key_excl
 static void manager_default_msg_cb(void *data, struct stasis_subscription *sub,
 				    struct stasis_message *message)
 {
-	struct ao2_container *sessions;
+	struct ao2_container *sessions = data;
 	struct ast_manager_event_blob *ev;
 
-	if (!stasis_message_can_be_ami(message)) {
-		/* Not an AMI message; disregard */
-		return;
-	}
-
-	sessions = ao2_global_obj_ref(mgr_sessions);
+	/*
+	 * This callback only receives messages that can be turned into AMI events, so
+	 * no need to check that the message can be turned into an event before checking for listeners.
+	 */
 	if (!any_manager_listeners(sessions)) {
 		/* Nobody is listening */
-		ao2_cleanup(sessions);
 		return;
 	}
 
 	ev = stasis_message_to_ami(message);
 	if (!ev) {
 		/* Conversion failure */
-		ao2_cleanup(sessions);
 		return;
 	}
 
 	manager_event_sessions(sessions, ev->event_flags, ev->manager_event,
 		"%s", ev->extra_fields);
 	ao2_ref(ev, -1);
-	ao2_cleanup(sessions);
 }
 
 static void manager_generic_msg_cb(void *data, struct stasis_subscription *sub,
@@ -1995,12 +590,10 @@ static void manager_generic_msg_cb(void *data, struct stasis_subscription *sub,
 	const char *type;
 	struct ast_json *event;
 	struct ast_str *event_buffer;
-	struct ao2_container *sessions;
+	struct ao2_container *sessions = data;
 
-	sessions = ao2_global_obj_ref(mgr_sessions);
 	if (!any_manager_listeners(sessions)) {
 		/* Nobody is listening */
-		ao2_cleanup(sessions);
 		return;
 	}
 
@@ -2012,13 +605,33 @@ static void manager_generic_msg_cb(void *data, struct stasis_subscription *sub,
 	event_buffer = ast_manager_str_from_json_object(event, NULL);
 	if (!event_buffer) {
 		ast_log(AST_LOG_WARNING, "Error while creating payload for event %s\n", type);
-		ao2_cleanup(sessions);
 		return;
 	}
+
 	manager_event_sessions(sessions, class_type, type,
 		"%s", ast_str_buffer(event_buffer));
 	ast_free(event_buffer);
-	ao2_cleanup(sessions);
+}
+
+/*!
+ * \brief Callback for subscription change messages
+ * \param userdata The subscription user data (in our case a pointer to the sessions container)
+ * \param sub The subscription
+ * \param message The message
+ */
+static void manager_subscription_change_msg_cb(void *userdata, struct stasis_subscription *sub,
+		struct stasis_message *message)
+{
+	/*
+	 * When the subscription unsubscribes a final message is sent to the subscription
+	 * to indicate it. We use this to manage the lifetime of the sessions container
+	 * pointer stored with the subscription. When the subscription is done we drop
+	 * the reference to the sessions container (userdata) so it can be cleaned up
+	 * if needed.
+	 */
+	if (stasis_subscription_final_message(sub, message)) {
+		ao2_cleanup(userdata);
+	}
 }
 
 void ast_manager_publish_event(const char *type, int class_type, struct ast_json *obj)
@@ -2075,58 +688,6 @@ int ast_manager_check_enabled(void)
 int ast_webmanager_check_enabled(void)
 {
 	return (webmanager_enabled && manager_enabled);
-}
-
-/*!
- * Grab a reference to the last event, update usecount as needed.
- * Can handle a NULL pointer.
- */
-static struct eventqent *grab_last(void)
-{
-	struct eventqent *ret;
-
-	AST_RWLIST_WRLOCK(&all_events);
-	ret = AST_RWLIST_LAST(&all_events);
-	/* the list is never empty now, but may become so when
-	 * we optimize it in the future, so be prepared.
-	 */
-	if (ret) {
-		ast_atomic_fetchadd_int(&ret->usecount, 1);
-	}
-	AST_RWLIST_UNLOCK(&all_events);
-	return ret;
-}
-
-/*!
- * Purge unused events. Remove elements from the head
- * as long as their usecount is 0 and there is a next element.
- */
-static void purge_events(void)
-{
-	struct eventqent *ev;
-	struct timeval now = ast_tvnow();
-
-	AST_RWLIST_WRLOCK(&all_events);
-	while ( (ev = AST_RWLIST_FIRST(&all_events)) &&
-	    ev->usecount == 0 && AST_RWLIST_NEXT(ev, eq_next)) {
-		AST_RWLIST_REMOVE_HEAD(&all_events, eq_next);
-		ast_free(ev);
-	}
-
-	AST_RWLIST_TRAVERSE_SAFE_BEGIN(&all_events, ev, eq_next) {
-		/* Never release the last event */
-		if (!AST_RWLIST_NEXT(ev, eq_next)) {
-			break;
-		}
-
-		/* 2.5 times whatever the HTTP timeout is (maximum 2.5 hours) is the maximum time that we will definitely cache an event */
-		if (ev->usecount == 0 && ast_tvdiff_sec(now, ev->tv) > (httptimeout > 3600 ? 3600 : httptimeout) * 2.5) {
-			AST_RWLIST_REMOVE_CURRENT(eq_next);
-			ast_free(ev);
-		}
-	}
-	AST_RWLIST_TRAVERSE_SAFE_END;
-	AST_RWLIST_UNLOCK(&all_events);
 }
 
 /*!
@@ -2312,14 +873,34 @@ static struct mansession_session *unref_mansession(struct mansession_session *s)
 
 static void event_filter_destructor(void *obj)
 {
-	regex_t *regex_filter = obj;
-	regfree(regex_filter);
+	struct event_filter_entry *entry = obj;
+	if (entry->regex_filter) {
+		regfree(entry->regex_filter);
+		ast_free(entry->regex_filter);
+	}
+	ast_free(entry->event_name);
+	ast_free(entry->header_name);
+	ast_free(entry->string_filter);
+}
+
+static void session_notify(struct mansession_session *session)
+{
+	if (!session->managerid) {
+		/* TCP based connections are easy and use an alert pipe, which requires no locking */
+		ast_alertpipe_write(session->alert_pipe);
+	} else {
+		/* HTTP based connections require locking as multiple HTTP connections can end up using the same session */
+		ast_mutex_lock(&session->http_thread_lock);
+		if (session->http_thread != AST_PTHREADT_NULL) {
+			pthread_kill(session->http_thread, SIGURG);
+		}
+		ast_mutex_unlock(&session->http_thread_lock);
+	}
 }
 
 static void session_destructor(void *obj)
 {
 	struct mansession_session *session = obj;
-	struct eventqent *eqe = session->last_ev;
 	struct ast_datastore *datastore;
 
 	/* Get rid of each of the data stores on the session */
@@ -2328,26 +909,29 @@ static void session_destructor(void *obj)
 		ast_datastore_free(datastore);
 	}
 
-	if (eqe) {
-		ast_atomic_fetchadd_int(&eqe->usecount, -1);
-	}
 	if (session->chanvars) {
 		ast_variables_destroy(session->chanvars);
 	}
 
-	if (session->whitefilters) {
-		ao2_t_ref(session->whitefilters, -1, "decrement ref for white container, should be last one");
+	if (session->includefilters) {
+		ao2_t_ref(session->includefilters, -1, "decrement ref for include container, should be last one");
 	}
 
-	if (session->blackfilters) {
-		ao2_t_ref(session->blackfilters, -1, "decrement ref for black container, should be last one");
+	if (session->excludefilters) {
+		ao2_t_ref(session->excludefilters, -1, "decrement ref for exclude container, should be last one");
 	}
 
-	ast_mutex_destroy(&session->notify_lock);
+	AST_VECTOR_CALLBACK_VOID(&session->pending_events, ao2_cleanup);
+	AST_VECTOR_FREE(&session->pending_events);
+	ast_mutex_destroy(&session->http_thread_lock);
+	ast_mutex_destroy(&session->pending_events_lock);
+
+	/* On initialization the alert pipe is set to -1, ensuring it is safe to call close */
+	ast_alertpipe_close(session->alert_pipe);
 }
 
 /*! \brief Allocate manager session structure and add it to the list of sessions */
-static struct mansession_session *build_mansession(const struct ast_sockaddr *addr)
+static struct mansession_session *build_mansession(const struct ast_sockaddr *addr, unsigned int needs_alert_pipe)
 {
 	struct ao2_container *sessions;
 	struct mansession_session *newsession;
@@ -2357,19 +941,28 @@ static struct mansession_session *build_mansession(const struct ast_sockaddr *ad
 		return NULL;
 	}
 
-	newsession->whitefilters = ao2_container_alloc_list(AO2_ALLOC_OPT_LOCK_MUTEX, 0, NULL, NULL);
-	newsession->blackfilters = ao2_container_alloc_list(AO2_ALLOC_OPT_LOCK_MUTEX, 0, NULL, NULL);
-	if (!newsession->whitefilters || !newsession->blackfilters) {
+	AST_VECTOR_INIT(&newsession->pending_events, 0);
+	ast_alertpipe_clear(newsession->alert_pipe);
+	ast_mutex_init(&newsession->pending_events_lock);
+	ast_mutex_init(&newsession->http_thread_lock);
+	AST_LIST_HEAD_INIT_NOLOCK(&newsession->datastores);
+
+	newsession->includefilters = ao2_container_alloc_list(AO2_ALLOC_OPT_LOCK_MUTEX, 0, NULL, NULL);
+	newsession->excludefilters = ao2_container_alloc_list(AO2_ALLOC_OPT_LOCK_MUTEX, 0, NULL, NULL);
+	if (!newsession->includefilters || !newsession->excludefilters) {
 		ao2_ref(newsession, -1);
 		return NULL;
 	}
 
-	newsession->waiting_thread = AST_PTHREADT_NULL;
+	newsession->http_thread = AST_PTHREADT_NULL;
 	newsession->writetimeout = 100;
-	newsession->send_events = -1;
+	newsession->send_events = 0; /* Until authenticated this session will not receive events */
 	ast_sockaddr_copy(&newsession->addr, addr);
 
-	ast_mutex_init(&newsession->notify_lock);
+	if (needs_alert_pipe && ast_alertpipe_init(newsession->alert_pipe)) {
+		ao2_ref(newsession, -1);
+		return NULL;
+	}
 
 	sessions = ao2_global_obj_ref(mgr_sessions);
 	if (sessions) {
@@ -2465,10 +1058,6 @@ static char *handle_showmancmd(struct ast_cli_entry *e, int cmd, struct ast_cli_
 	int num;
 	int l;
 	const char *auth_str;
-#ifdef AST_XML_DOCS
-	char syntax_title[64], description_title[64], synopsis_title[64], seealso_title[64];
-	char arguments_title[64], privilege_title[64], final_response_title[64], list_responses_title[64];
-#endif
 
 	switch (cmd) {
 	case CLI_INIT:
@@ -2496,18 +1085,6 @@ static char *handle_showmancmd(struct ast_cli_entry *e, int cmd, struct ast_cli_
 
 	authority = ast_str_alloca(MAX_AUTH_PERM_STRING);
 
-#ifdef AST_XML_DOCS
-	/* setup the titles */
-	term_color(synopsis_title, "[Synopsis]\n", COLOR_MAGENTA, 0, 40);
-	term_color(description_title, "[Description]\n", COLOR_MAGENTA, 0, 40);
-	term_color(syntax_title, "[Syntax]\n", COLOR_MAGENTA, 0, 40);
-	term_color(seealso_title, "[See Also]\n", COLOR_MAGENTA, 0, 40);
-	term_color(arguments_title, "[Arguments]\n", COLOR_MAGENTA, 0, 40);
-	term_color(privilege_title, "[Privilege]\n", COLOR_MAGENTA, 0, 40);
-	term_color(final_response_title, "[Final Response]\n", COLOR_MAGENTA, 0, 40);
-	term_color(list_responses_title, "[List Responses]\n", COLOR_MAGENTA, 0, 40);
-#endif
-
 	AST_RWLIST_RDLOCK(&actions);
 	AST_RWLIST_TRAVERSE(&actions, cur, list) {
 		for (num = 3; num < a->argc; num++) {
@@ -2516,22 +1093,26 @@ static char *handle_showmancmd(struct ast_cli_entry *e, int cmd, struct ast_cli_
 
 #ifdef AST_XML_DOCS
 				if (cur->docsrc == AST_XML_DOC) {
-					char *syntax = ast_xmldoc_printable(S_OR(cur->syntax, "Not available"), 1);
 					char *synopsis = ast_xmldoc_printable(S_OR(cur->synopsis, "Not available"), 1);
+					char *provided_by = ast_xmldoc_printable(S_OR(cur->provided_by, "Not available"), 1);
+					char *since = ast_xmldoc_printable(S_OR(cur->since, "Not available"), 1);
 					char *description = ast_xmldoc_printable(S_OR(cur->description, "Not available"), 1);
+					char *syntax = ast_xmldoc_printable(S_OR(cur->syntax, "Not available"), 1);
 					char *arguments = ast_xmldoc_printable(S_OR(cur->arguments, "Not available"), 1);
-					char *seealso = ast_xmldoc_printable(S_OR(cur->seealso, "Not available"), 1);
 					char *privilege = ast_xmldoc_printable(S_OR(auth_str, "Not available"), 1);
+					char *seealso = ast_xmldoc_printable(S_OR(cur->seealso, "Not available"), 1);
 					char *responses = ast_xmldoc_printable("None", 1);
 
-					if (!syntax || !synopsis || !description || !arguments
-							|| !seealso || !privilege || !responses) {
-						ast_free(syntax);
+					if (!synopsis || !provided_by || !since || !description || !syntax || !arguments
+							|| !privilege || !seealso || !responses) {
 						ast_free(synopsis);
+						ast_free(provided_by);
+						ast_free(since);
 						ast_free(description);
+						ast_free(syntax);
 						ast_free(arguments);
-						ast_free(seealso);
 						ast_free(privilege);
+						ast_free(seealso);
 						ast_free(responses);
 						ast_cli(a->fd, "Allocation failure.\n");
 						AST_RWLIST_UNLOCK(&actions);
@@ -2539,14 +1120,36 @@ static char *handle_showmancmd(struct ast_cli_entry *e, int cmd, struct ast_cli_
 						return CLI_FAILURE;
 					}
 
-					ast_cli(a->fd, "%s%s\n\n%s%s\n\n%s%s\n\n%s%s\n\n%s%s\n\n%s%s\n\n%s",
-						syntax_title, syntax,
-						synopsis_title, synopsis,
-						description_title, description,
-						arguments_title, arguments,
-						seealso_title, seealso,
-						privilege_title, privilege,
-						list_responses_title);
+					ast_cli(a->fd, "\n"
+						"%s  -= Info about Manager Command '%s' =- %s\n\n"
+						COLORIZE_FMT "\n"
+						"%s\n\n"
+						COLORIZE_FMT "\n"
+						"%s\n\n"
+						COLORIZE_FMT "\n"
+						"%s\n\n"
+						COLORIZE_FMT "\n"
+						"%s\n\n"
+						COLORIZE_FMT "\n"
+						"%s\n\n"
+						COLORIZE_FMT "\n"
+						"%s\n\n"
+						COLORIZE_FMT "\n"
+						"%s\n\n"
+						COLORIZE_FMT "\n"
+						"%s\n\n"
+						COLORIZE_FMT "\n",
+						ast_term_color(COLOR_MAGENTA, 0), cur->action, ast_term_reset(),
+						COLORIZE(COLOR_MAGENTA, 0, "[Synopsis]"), synopsis,
+						COLORIZE(COLOR_MAGENTA, 0, "[Provided By]"), provided_by,
+						COLORIZE(COLOR_MAGENTA, 0, "[Since]"), since,
+						COLORIZE(COLOR_MAGENTA, 0, "[Description]"), description,
+						COLORIZE(COLOR_MAGENTA, 0, "[Syntax]"), syntax,
+						COLORIZE(COLOR_MAGENTA, 0, "[Arguments]"), arguments,
+						COLORIZE(COLOR_MAGENTA, 0, "[Privilege]"), privilege,
+						COLORIZE(COLOR_MAGENTA, 0, "[See Also]"), seealso,
+						COLORIZE(COLOR_MAGENTA, 0, "[List Responses]")
+						);
 
 					if (!cur->list_responses) {
 						ast_cli(a->fd, "%s\n\n", responses);
@@ -2557,22 +1160,34 @@ static char *handle_showmancmd(struct ast_cli_entry *e, int cmd, struct ast_cli_
 							print_event_instance(a, temp);
 						}
 					}
+					ast_cli(a->fd,
+						COLORIZE_FMT "\n",
+						COLORIZE(COLOR_MAGENTA, 0, "[End List Responses]")
+						);
 
-					ast_cli(a->fd, "%s", final_response_title);
-
+					ast_cli(a->fd, "\n"
+						COLORIZE_FMT "\n",
+						COLORIZE(COLOR_MAGENTA, 0, "[Final Response]")
+						);
 					if (!cur->final_response) {
 						ast_cli(a->fd, "%s\n\n", responses);
 					} else {
 						ast_cli(a->fd, "Event: %s\n", cur->final_response->name);
 						print_event_instance(a, cur->final_response);
 					}
+					ast_cli(a->fd,
+						COLORIZE_FMT "\n",
+						COLORIZE(COLOR_MAGENTA, 0, "[End Final Response]")
+						);
 
-					ast_free(syntax);
 					ast_free(synopsis);
+					ast_free(provided_by);
+					ast_free(since);
 					ast_free(description);
+					ast_free(syntax);
 					ast_free(arguments);
-					ast_free(seealso);
 					ast_free(privilege);
+					ast_free(seealso);
 					ast_free(responses);
 				} else
 #endif
@@ -2772,6 +1387,72 @@ static char *handle_showmancmds(struct ast_cli_entry *e, int cmd, struct ast_cli
 	return CLI_SUCCESS;
 }
 
+/*! \brief CLI command manager kick session */
+static char *handle_kickmanconn(struct ast_cli_entry *e, int cmd, struct ast_cli_args *a)
+{
+	struct ao2_container *sessions;
+	struct mansession_session *session;
+	struct ao2_iterator i;
+	int fd = -1;
+	int found = 0;
+
+	switch (cmd) {
+	case CLI_INIT:
+		e->command = "manager kick session";
+		e->usage =
+			"Usage: manager kick session <file descriptor>\n"
+			"	Kick an active Asterisk Manager Interface session\n";
+		return NULL;
+	case CLI_GENERATE:
+		return NULL;
+	}
+
+	if (a->argc != 4) {
+		return CLI_SHOWUSAGE;
+	}
+
+	fd = atoi(a->argv[3]);
+	if (fd <= 0) { /* STDOUT won't be a valid AMI fd either */
+		ast_cli(a->fd, "Invalid AMI file descriptor: %s\n", a->argv[3]);
+		return CLI_FAILURE;
+	}
+
+	sessions = ao2_global_obj_ref(mgr_sessions);
+	if (sessions) {
+		i = ao2_iterator_init(sessions, 0);
+		ao2_ref(sessions, -1);
+		while ((session = ao2_iterator_next(&i))) {
+			ao2_lock(session);
+			if (session->stream) {
+				if (ast_iostream_get_fd(session->stream) == fd) {
+					if (session->kicked) {
+						ast_cli(a->fd, "Manager session using file descriptor %d has already been kicked\n", fd);
+						ao2_unlock(session);
+						unref_mansession(session);
+						break;
+					}
+					fd = ast_iostream_get_fd(session->stream);
+					found = fd;
+					ast_cli(a->fd, "Kicking manager session connected using file descriptor %d\n", fd);
+					session->kicked = 1;
+					ao2_unlock(session);
+					session_notify(session);
+					unref_mansession(session);
+					break;
+				}
+			}
+			ao2_unlock(session);
+			unref_mansession(session);
+		}
+		ao2_iterator_destroy(&i);
+	}
+
+	if (!found) {
+		ast_cli(a->fd, "No manager session found using file descriptor %d\n", fd);
+	}
+	return CLI_SUCCESS;
+}
+
 /*! \brief CLI command manager list connected */
 static char *handle_showmanconn(struct ast_cli_entry *e, int cmd, struct ast_cli_args *a)
 {
@@ -2822,33 +1503,6 @@ static char *handle_showmanconn(struct ast_cli_entry *e, int cmd, struct ast_cli
 	return CLI_SUCCESS;
 }
 
-/*! \brief CLI command manager list eventq */
-/* Should change to "manager show connected" */
-static char *handle_showmaneventq(struct ast_cli_entry *e, int cmd, struct ast_cli_args *a)
-{
-	struct eventqent *s;
-	switch (cmd) {
-	case CLI_INIT:
-		e->command = "manager show eventq";
-		e->usage =
-			"Usage: manager show eventq\n"
-			"	Prints a listing of all events pending in the Asterisk manger\n"
-			"event queue.\n";
-		return NULL;
-	case CLI_GENERATE:
-		return NULL;
-	}
-	AST_RWLIST_RDLOCK(&all_events);
-	AST_RWLIST_TRAVERSE(&all_events, s, eq_next) {
-		ast_cli(a->fd, "Usecount: %d\n", s->usecount);
-		ast_cli(a->fd, "Category: %d\n", s->category);
-		ast_cli(a->fd, "Event:\n%s", s->eventdata);
-	}
-	AST_RWLIST_UNLOCK(&all_events);
-
-	return CLI_SUCCESS;
-}
-
 static int reload_module(void);
 
 /*! \brief CLI command manager reload */
@@ -2869,19 +1523,6 @@ static char *handle_manager_reload(struct ast_cli_entry *e, int cmd, struct ast_
 	}
 	reload_module();
 	return CLI_SUCCESS;
-}
-
-static struct eventqent *advance_event(struct eventqent *e)
-{
-	struct eventqent *next;
-
-	AST_RWLIST_RDLOCK(&all_events);
-	if ((next = AST_RWLIST_NEXT(e, eq_next))) {
-		ast_atomic_fetchadd_int(&next->usecount, 1);
-		ast_atomic_fetchadd_int(&e->usecount, -1);
-	}
-	AST_RWLIST_UNLOCK(&all_events);
-	return next;
 }
 
 #define	GET_HEADER_FIRST_MATCH	0
@@ -3389,8 +2030,9 @@ static int set_eventmask(struct mansession *s, const char *eventmask)
 	int maskint = strings_to_mask(eventmask);
 
 	ao2_lock(s->session);
+	/* Limit what event categories are sent to the client based on read permissions */
 	if (maskint >= 0) {
-		s->session->send_events = maskint;
+		s->session->send_events = s->session->readperm & maskint;
 	}
 	ao2_unlock(s->session);
 
@@ -3631,6 +2273,7 @@ static int authenticate(struct mansession *s, const struct message *m)
 	struct ast_manager_user *user = NULL;
 	regex_t *regex_filter;
 	struct ao2_iterator filter_iter;
+	const char *events;
 
 	if (ast_strlen_zero(username)) {	/* missing username */
 		return -1;
@@ -3696,23 +2339,33 @@ static int authenticate(struct mansession *s, const struct message *m)
 		s->session->chanvars = ast_variables_dup(user->chanvars);
 	}
 
-	filter_iter = ao2_iterator_init(user->whitefilters, 0);
+	filter_iter = ao2_iterator_init(user->includefilters, 0);
 	while ((regex_filter = ao2_iterator_next(&filter_iter))) {
-		ao2_t_link(s->session->whitefilters, regex_filter, "add white user filter to session");
+		ao2_t_link(s->session->includefilters, regex_filter, "add include user filter to session");
 		ao2_t_ref(regex_filter, -1, "remove iterator ref");
 	}
 	ao2_iterator_destroy(&filter_iter);
 
-	filter_iter = ao2_iterator_init(user->blackfilters, 0);
+	filter_iter = ao2_iterator_init(user->excludefilters, 0);
 	while ((regex_filter = ao2_iterator_next(&filter_iter))) {
-		ao2_t_link(s->session->blackfilters, regex_filter, "add black user filter to session");
+		ao2_t_link(s->session->excludefilters, regex_filter, "add exclude user filter to session");
 		ao2_t_ref(regex_filter, -1, "remove iterator ref");
 	}
 	ao2_iterator_destroy(&filter_iter);
 
 	s->session->sessionstart = time(NULL);
 	s->session->sessionstart_tv = ast_tvnow();
-	set_eventmask(s, astman_get_header(m, "Events"));
+
+	/* When authenticating an Events header can be used to specify what event
+	 * categories are desired. If no Events header is present or it is empty
+	 * then the default read permissions of the user should be used.
+	 */
+	events = astman_get_header(m, "Events");
+	if (!ast_strlen_zero(events)) {
+		set_eventmask(s, events);
+	} else {
+		s->session->send_events = s->session->readperm;
+	}
 
 	report_auth_success(s);
 
@@ -3759,7 +2412,7 @@ void astman_live_dangerously(int new_live_dangerously)
  * \return 1 on restricted file
  * \return -1 on failure
  */
-static int restrictedFile(const char *filename)
+static int is_restricted_file(const char *filename)
 {
 	char *stripped_filename;
 	RAII_VAR(char *, path, NULL, ast_free);
@@ -3811,9 +2464,9 @@ static int action_getconfig(struct mansession *s, const struct message *m)
 		return 0;
 	}
 
-	ret = restrictedFile(fn);
+	ret = is_restricted_file(fn);
 	if (ret == 1) {
-		astman_send_error(s, m, "File requires escalated priveledges");
+		astman_send_error(s, m, "File requires escalated privileges");
 		return 0;
 	} else if (ret == -1) {
 		astman_send_error(s, m, "Config file not found");
@@ -3872,9 +2525,19 @@ static int action_listcategories(struct mansession *s, const struct message *m)
 	struct ast_category *category = NULL;
 	struct ast_flags config_flags = { CONFIG_FLAG_WITHCOMMENTS | CONFIG_FLAG_NOCACHE };
 	int catcount = 0;
+	int ret = 0;
 
 	if (ast_strlen_zero(fn)) {
 		astman_send_error(s, m, "Filename not specified");
+		return 0;
+	}
+
+	ret = is_restricted_file(fn);
+	if (ret == 1) {
+		astman_send_error(s, m, "File requires escalated privileges");
+		return 0;
+	} else if (ret == -1) {
+		astman_send_error(s, m, "Config file not found");
 		return 0;
 	}
 
@@ -3947,8 +2610,8 @@ static int action_getconfigjson(struct mansession *s, const struct message *m)
 		return 0;
 	}
 
-	if (restrictedFile(fn)) {
-		astman_send_error(s, m, "File requires escalated priveledges");
+	if (is_restricted_file(fn)) {
+		astman_send_error(s, m, "File requires escalated privileges");
 		return 0;
 	}
 
@@ -4303,8 +2966,8 @@ static int action_updateconfig(struct mansession *s, const struct message *m)
 		astman_send_error(s, m, "Filename not specified");
 		return 0;
 	}
-	if (restrictedFile(sfn) || restrictedFile(dfn)) {
-		astman_send_error(s, m, "File requires escalated priveledges");
+	if (is_restricted_file(sfn) || is_restricted_file(dfn)) {
+		astman_send_error(s, m, "File requires escalated privileges");
 		return 0;
 	}
 	if (!(cfg = ast_config_load2(sfn, "manager", config_flags))) {
@@ -4382,11 +3045,67 @@ static int action_createconfig(struct mansession *s, const struct message *m)
 {
 	int fd;
 	const char *fn = astman_get_header(m, "Filename");
-	struct ast_str *filepath = ast_str_alloca(PATH_MAX);
-	ast_str_set(&filepath, 0, "%s/", ast_config_AST_CONFIG_DIR);
-	ast_str_append(&filepath, 0, "%s", fn);
+	char *stripped_filename;
+	RAII_VAR(char *, filepath, NULL, ast_free);
+	RAII_VAR(char *, real_dir, NULL, ast_std_free);
+	RAII_VAR(char *, real_path, NULL, ast_free);
+	char *filename;
 
-	if ((fd = open(ast_str_buffer(filepath), O_CREAT | O_EXCL, AST_FILE_MODE)) != -1) {
+	if (ast_strlen_zero(fn)) {
+		astman_send_error(s, m, "Filename not specified");
+		return 0;
+	}
+
+	stripped_filename = ast_strip(ast_strdupa(fn));
+
+	/* If the file name is relative, prepend ast_config_AST_CONFIG_DIR */
+	if (stripped_filename[0] != '/') {
+		if (ast_asprintf(&filepath, "%s/%s", ast_config_AST_CONFIG_DIR, stripped_filename) == -1) {
+			return -1;
+		}
+	} else {
+		filepath = ast_strdup(stripped_filename);
+	}
+
+	/*
+	 * We can't call is_restricted_file() here because it uses realpath() and...
+	 *
+	 * realpath() and other functions that canonicalize paths won't work with
+	 * a filename that doesn't exist, so we need to separate the directory
+	 * from the filename and canonicalize the directory first.  We have to do
+	 * the separation manually because dirname() and basename() aren't all
+	 * that friendly to multi-threaded programs and there are different
+	 * versions of basename for glibc and POSIX.
+	 */
+
+	filename = strrchr(filepath, '/');
+	if (!filename) {
+		astman_send_error(s, m, "Filename is invalid");
+		return 0;
+	}
+	*filename = '\0';
+	filename++;
+
+	/* filepath just has the directory now so canonicalize it. */
+	real_dir = realpath(filepath, NULL);
+	if (ast_strlen_zero(real_dir)) {
+		astman_send_error(s, m, strerror(errno));
+		return 0;
+	}
+
+	/* Check if the directory is restricted. */
+	if (!live_dangerously && !ast_begins_with(real_dir, ast_config_AST_CONFIG_DIR)) {
+		astman_send_error(s, m, "File requires escalated privileges");
+		return 0;
+	}
+
+	/* Create the final file path. */
+	if (ast_asprintf(&real_path, "%s/%s", real_dir, filename) == -1) {
+		astman_send_error(s, m, strerror(errno));
+		return -1;
+	}
+
+	if ((fd = open(real_path, O_CREAT | O_EXCL, AST_FILE_MODE)) != -1) {
 		close(fd);
 		astman_send_ack(s, m, "New configuration file created successfully");
 	} else {
@@ -4396,12 +3115,198 @@ static int action_createconfig(struct mansession *s, const struct message *m)
 	return 0;
 }
 
+static int action_waitevent_tcp(struct mansession *s, const struct message *m, const char *id, int timeout)
+{
+	struct pollfd pfds[2];
+	int x, res;
+	size_t events_count;
+	struct eventqent **events;
+
+	/* Since we don't have access to the reusable pollfd, we set it up each time */
+	memset(pfds, 0, sizeof(pfds));
+	pfds[0].fd = ast_iostream_get_fd(s->session->stream);
+	pfds[0].events = POLLIN | POLLPRI;
+	pfds[1].fd = ast_alertpipe_readfd(s->session->alert_pipe);
+	pfds[1].events = POLLIN | POLLPRI;
+
+	ast_debug(1, "Starting waiting for an event!\n");
+
+	for (x = 0; x < timeout || timeout < 0; x++) {
+		/*
+		 * Poll on both the TCP connection as well as the alert pipe for events,
+		 * and when it comes to the timeout we get it passed in as seconds and the
+		 * poll will wake up every second. The for loop then enforces the timeout.
+		 */
+		res = ast_poll(pfds, 2, 1000);
+		if (res == -1) {
+			if (errno == EINTR || errno == EAGAIN) {
+				continue;
+			}
+			ast_log(LOG_WARNING, "poll() returned error: %s\n", strerror(errno));
+			return -1;
+		}
+
+		/* If the alert pipe has data that means there are events waiting */
+		if (pfds[1].revents) {
+			/* If the session has been kicked go no further */
+			if (s->session->kicked) {
+				ast_debug(1, "Manager session has been kicked\n");
+				return -1;
+			}
+
+			ast_alertpipe_read(s->session->alert_pipe);
+			break;
+		}
+
+		/* If any data came from the TCP connection break now or else poll will return immediately */
+		if (pfds[0].revents) {
+			break;
+		}
+	}
+
+	ast_debug(1, "Finished waiting for an event!\n");
+
+	/* To reduce contention we lock only long enough to steal the events */
+	ast_mutex_lock(&s->session->pending_events_lock);
+	events_count = AST_VECTOR_SIZE(&s->session->pending_events);
+	events = AST_VECTOR_STEAL_ELEMENTS(&s->session->pending_events);
+	ast_mutex_unlock(&s->session->pending_events_lock);
+
+	ao2_lock(s->session);
+	astman_send_response(s, m, "Success", "Waiting for Event completed.");
+
+	for (x = 0; x < events_count; x++) {
+		struct eventqent *eqe = events[x];
+
+		if (((s->session->send_events & eqe->category) == eqe->category) &&
+			should_send_event(s->session->includefilters, s->session->excludefilters, eqe)) {
+			astman_append(s, "%s", ast_str_buffer(eqe->message));
+		}
+
+		ao2_ref(eqe, -1);
+	}
+
+	astman_append(s,
+		"Event: WaitEventComplete\r\n"
+		"%s"
+		"\r\n", id);
+	ao2_unlock(s->session);
+
+	ast_free(events);
+
+	return 0;
+}
+
+static int action_waitevent_http(struct mansession *s, const struct message *m, const char *id, int timeout)
+{
+	time_t now;
+	int max, needexit = 0, x;
+
+	ast_mutex_lock(&s->session->http_thread_lock);
+	if (s->session->http_thread != AST_PTHREADT_NULL) {
+		pthread_kill(s->session->http_thread, SIGURG);
+	}
+	ast_mutex_unlock(&s->session->http_thread_lock);
+
+	ao2_lock(s->session);
+
+	/*
+	 * Make sure the timeout is within the expire time of the session,
+	 * as the client will likely abort the request if it does not see
+	 * data coming after some amount of time.
+	 */
+	now = time(NULL);
+	max = s->session->sessiontimeout - now - 10;
+
+	if (max < 0) {	/* We are already late. Strange but possible. */
+		max = 0;
+	}
+	if (timeout < 0 || timeout > max) {
+		timeout = max;
+	}
+	if (!s->session->send_events) {	/* make sure we record events */
+		s->session->send_events = s->session->readperm;
+	}
+	ao2_unlock(s->session);
+
+	ast_mutex_lock(&s->session->http_thread_lock);
+	s->session->http_thread = pthread_self();	/* let new events wake up this thread */
+	ast_mutex_unlock(&s->session->http_thread_lock);
+	ast_debug(1, "Starting waiting for an event!\n");
+
+	for (x = 0; x < timeout || timeout < 0; x++) {
+		ast_mutex_lock(&s->session->pending_events_lock);
+		if (AST_VECTOR_SIZE(&s->session->pending_events)) {
+			needexit = 1;
+		}
+		ast_mutex_unlock(&s->session->pending_events_lock);
+
+		ao2_lock(s->session);
+		if (s->session->needdestroy) {
+			needexit = 1;
+		}
+		ao2_unlock(s->session);
+		/* We can have multiple HTTP session point to the same mansession entry.
+		 * The way we deal with it is not very nice: newcomers kick out the previous
+		 * HTTP session. XXX this needs to be improved.
+		 */
+		ast_mutex_lock(&s->session->http_thread_lock);
+		if (s->session->http_thread != pthread_self()) {
+			needexit = 1;
+		}
+		ast_mutex_unlock(&s->session->http_thread_lock);
+		if (needexit) {
+			break;
+		}
+
+		sleep(1);
+	}
+	ast_debug(1, "Finished waiting for an event!\n");
+
+	ast_mutex_lock(&s->session->http_thread_lock);
+	if (s->session->http_thread == pthread_self()) {
+		size_t events_count;
+		struct eventqent **events;
+
+		s->session->http_thread = AST_PTHREADT_NULL;
+		ast_mutex_unlock(&s->session->http_thread_lock);
+
+		/* To reduce contention we lock only long enough to steal the events */
+		ast_mutex_lock(&s->session->pending_events_lock);
+		events_count = AST_VECTOR_SIZE(&s->session->pending_events);
+		events = AST_VECTOR_STEAL_ELEMENTS(&s->session->pending_events);
+		ast_mutex_unlock(&s->session->pending_events_lock);
+
+		ao2_lock(s->session);
+		astman_send_response(s, m, "Success", "Waiting for Event completed.");
+		for (x = 0; x < events_count; x++) {
+			struct eventqent *eqe = events[x];
+
+			if (((s->session->send_events & eqe->category) == eqe->category) &&
+				should_send_event(s->session->includefilters, s->session->excludefilters, eqe)) {
+				astman_append(s, "%s", ast_str_buffer(eqe->message));
+			}
+
+			ao2_ref(eqe, -1);
+		}
+		astman_append(s,
+			"Event: WaitEventComplete\r\n"
+			"%s"
+			"\r\n", id);
+		ao2_unlock(s->session);
+		ast_free(events);
+	} else {
+		ast_mutex_unlock(&s->session->http_thread_lock);
+		ast_debug(1, "Abandoning event request!\n");
+	}
+
+	return 0;
+}
+
 static int action_waitevent(struct mansession *s, const struct message *m)
 {
 	const char *timeouts = astman_get_header(m, "Timeout");
 	int timeout = -1;
-	int x;
-	int needexit = 0;
 	const char *id = astman_get_header(m, "ActionID");
 	char idText[256];
 
@@ -4419,99 +3324,11 @@ static int action_waitevent(struct mansession *s, const struct message *m)
 		/* XXX maybe put an upper bound, or prevent the use of 0 ? */
 	}
 
-	ast_mutex_lock(&s->session->notify_lock);
-	if (s->session->waiting_thread != AST_PTHREADT_NULL) {
-		pthread_kill(s->session->waiting_thread, SIGURG);
-	}
-	ast_mutex_unlock(&s->session->notify_lock);
-
-	ao2_lock(s->session);
-
-	if (s->session->managerid) { /* AMI-over-HTTP session */
-		/*
-		 * Make sure the timeout is within the expire time of the session,
-		 * as the client will likely abort the request if it does not see
-		 * data coming after some amount of time.
-		 */
-		time_t now = time(NULL);
-		int max = s->session->sessiontimeout - now - 10;
-
-		if (max < 0) {	/* We are already late. Strange but possible. */
-			max = 0;
-		}
-		if (timeout < 0 || timeout > max) {
-			timeout = max;
-		}
-		if (!s->session->send_events) {	/* make sure we record events */
-			s->session->send_events = -1;
-		}
-	}
-	ao2_unlock(s->session);
-
-	ast_mutex_lock(&s->session->notify_lock);
-	s->session->waiting_thread = pthread_self();	/* let new events wake up this thread */
-	ast_mutex_unlock(&s->session->notify_lock);
-	ast_debug(1, "Starting waiting for an event!\n");
-
-	for (x = 0; x < timeout || timeout < 0; x++) {
-		ao2_lock(s->session);
-		if (AST_RWLIST_NEXT(s->session->last_ev, eq_next)) {
-			needexit = 1;
-		}
-		if (s->session->needdestroy) {
-			needexit = 1;
-		}
-		ao2_unlock(s->session);
-		/* We can have multiple HTTP session point to the same mansession entry.
-		 * The way we deal with it is not very nice: newcomers kick out the previous
-		 * HTTP session. XXX this needs to be improved.
-		 */
-		ast_mutex_lock(&s->session->notify_lock);
-		if (s->session->waiting_thread != pthread_self()) {
-			needexit = 1;
-		}
-		ast_mutex_unlock(&s->session->notify_lock);
-		if (needexit) {
-			break;
-		}
-		if (s->session->managerid == 0) {	/* AMI session */
-			if (ast_wait_for_input(ast_iostream_get_fd(s->session->stream), 1000)) {
-				break;
-			}
-		} else {	/* HTTP session */
-			sleep(1);
-		}
-	}
-	ast_debug(1, "Finished waiting for an event!\n");
-
-	ast_mutex_lock(&s->session->notify_lock);
-	if (s->session->waiting_thread == pthread_self()) {
-		struct eventqent *eqe = s->session->last_ev;
-
-		s->session->waiting_thread = AST_PTHREADT_NULL;
-		ast_mutex_unlock(&s->session->notify_lock);
-
-		ao2_lock(s->session);
-		astman_send_response(s, m, "Success", "Waiting for Event completed.");
-		while ((eqe = advance_event(eqe))) {
-			if (((s->session->readperm & eqe->category) == eqe->category)
-				&& ((s->session->send_events & eqe->category) == eqe->category)
-				&& match_filter(s, eqe->eventdata)) {
-				astman_append(s, "%s", eqe->eventdata);
-			}
-			s->session->last_ev = eqe;
-		}
-		astman_append(s,
-			"Event: WaitEventComplete\r\n"
-			"%s"
-			"\r\n", idText);
-		ao2_unlock(s->session);
+	if (!s->session->managerid) {
+		return action_waitevent_tcp(s, m, idText, timeout);
 	} else {
-		ast_mutex_unlock(&s->session->notify_lock);
-		ast_debug(1, "Abandoning event request!\n");
+		return action_waitevent_http(s, m, idText, timeout);
 	}
-
-	return 0;
 }
 
 static int action_listcommands(struct mansession *s, const struct message *m)
@@ -4604,8 +3421,7 @@ static int action_login(struct mansession *s, const struct message *m)
 	}
 	astman_send_ack(s, m, "Authentication accepted");
 	if ((s->session->send_events & EVENT_FLAG_SYSTEM)
-		&& (s->session->readperm & EVENT_FLAG_SYSTEM)
-		&& ast_test_flag(&ast_options, AST_OPT_FLAG_FULLY_BOOTED)) {
+		&& ast_fully_booted) {
 		struct ast_str *auth = ast_str_alloca(MAX_AUTH_PERM_STRING);
 		const char *cat_str = authority_to_str(EVENT_FLAG_SYSTEM, &auth);
 		long uptime = 0;
@@ -5175,6 +3991,12 @@ static int action_sendtext(struct mansession *s, const struct message *m)
 	return 0;
 }
 
+static int async_goto_with_discard_bridge_after(struct ast_channel *chan, const char *context, const char *exten, int priority)
+{
+	ast_bridge_discard_after_goto(chan);
+	return ast_async_goto(chan, context, exten, priority);
+}
+
 /*! \brief  action_redirect: The redirect manager command */
 static int action_redirect(struct mansession *s, const struct message *m)
 {
@@ -5253,7 +4075,7 @@ static int action_redirect(struct mansession *s, const struct message *m)
 
 	if (ast_strlen_zero(name2)) {
 		/* Single channel redirect in progress. */
-		res = ast_async_goto(chan, context, exten, pi);
+		res = async_goto_with_discard_bridge_after(chan, context, exten, pi);
 		if (!res) {
 			astman_send_ack(s, m, "Redirect successful");
 		} else {
@@ -5292,12 +4114,12 @@ static int action_redirect(struct mansession *s, const struct message *m)
 	}
 	ast_channel_unlock(chan2);
 
-	res = ast_async_goto(chan, context, exten, pi);
+	res = async_goto_with_discard_bridge_after(chan, context, exten, pi);
 	if (!res) {
 		if (!ast_strlen_zero(context2)) {
-			res = ast_async_goto(chan2, context2, exten2, pi2);
+			res = async_goto_with_discard_bridge_after(chan2, context2, exten2, pi2);
 		} else {
-			res = ast_async_goto(chan2, context, exten, pi);
+			res = async_goto_with_discard_bridge_after(chan2, context, exten, pi);
 		}
 		if (!res) {
 			astman_send_ack(s, m, "Dual Redirect successful");
@@ -6216,6 +5038,240 @@ aocmessage_cleanup:
 	return 0;
 }
 
+struct originate_permissions_entry {
+	const char *search;
+	int permission;
+	int (*searchfn)(const char *app, const char *data, const char *search);
+};
+
+/*!
+ * \internal
+ * \brief Check if the application is allowed for Originate
+ *
+ * \param app The "app" parameter
+ * \param data The "appdata" parameter (ignored)
+ * \param search The search string
+ * \retval 1 Match
+ * \retval 0 No match
+ */
+static int app_match(const char *app, const char *data, const char *search)
+{
+	/*
+	 * We use strcasestr so we don't have to trim any blanks
+	 * from the front or back of the string.
+	 */
+	return !!(strcasestr(app, search));
+}
+
+/*!
+ * \internal
+ * \brief Check if the appdata is allowed for Originate
+ *
+ * \param app The "app" parameter (ignored)
+ * \param data The "appdata" parameter
+ * \param search The search string
+ * \retval 1 Match
+ * \retval 0 No match
+ */
+static int appdata_match(const char *app, const char *data, const char *search)
+{
+	if (ast_strlen_zero(data)) {
+		return 0;
+	}
+	return !!(strstr(data, search));
+}
+
+/*!
+ * \internal
+ * \brief Check if the Queue application is allowed for Originate
+ *
+ * It's only allowed if there's no AGI parameter set
+ *
+ * \param app The "app" parameter
+ * \param data The "appdata" parameter
+ * \param search The search string
+ * \retval 1 Match
+ * \retval 0 No match
+ */
+static int queue_match(const char *app, const char *data, const char *search)
+{
+	char *parse;
+	AST_DECLARE_APP_ARGS(args,
+		AST_APP_ARG(queuename);
+		AST_APP_ARG(options);
+		AST_APP_ARG(url);
+		AST_APP_ARG(announceoverride);
+		AST_APP_ARG(queuetimeoutstr);
+		AST_APP_ARG(agi);
+		AST_APP_ARG(gosub);
+		AST_APP_ARG(rule);
+		AST_APP_ARG(position);
+	);
+
+	if (!strcasestr(app, "queue") || ast_strlen_zero(data)) {
+		return 0;
+	}
+
+	parse = ast_strdupa(data);
+	AST_STANDARD_APP_ARGS(args, parse);
+
+	/*
+	 * The Queue application is fine unless the AGI parameter is set.
+	 * If it is, we need to check the user's permissions.
+	 */
+	return !ast_strlen_zero(args.agi);
+}
+
+/*
+ * The Originate application and application data are passed
+ * to each searchfn in the list.  If a searchfn returns true
+ * and the user's permissions don't include the permissions specified
+ * in the list entry, the Originate action will be denied.
+ *
+ * If no searchfn returns true, the Originate action is allowed.
+ */
+static struct originate_permissions_entry originate_app_permissions[] = {
+	/*
+	 * The app_match function checks if the search string is
+	 * anywhere in the app parameter.  The check is case-insensitive.
+	 */
+	{ "agi", EVENT_FLAG_SYSTEM, app_match },
+	{ "dbdeltree", EVENT_FLAG_SYSTEM, app_match },
+	{ "exec", EVENT_FLAG_SYSTEM, app_match },
+	{ "externalivr", EVENT_FLAG_SYSTEM, app_match },
+	{ "mixmonitor", EVENT_FLAG_SYSTEM, app_match },
+	{ "originate", EVENT_FLAG_SYSTEM, app_match },
+	{ "reload", EVENT_FLAG_SYSTEM, app_match },
+	{ "system", EVENT_FLAG_SYSTEM, app_match },
+	/*
+	 * Since the queue_match function specifically checks
+	 * for the presence of the AGI parameter, we'll allow
+	 * the call if the user has either the AGI or SYSTEM
+	 * permission.
+	 */
+	{ "queue", EVENT_FLAG_AGI | EVENT_FLAG_SYSTEM, queue_match },
+	/*
+	 * The appdata_match function checks if the search string is
+	 * anywhere in the appdata parameter.  Unlike app_match,
+	 * the check is case-sensitive.  These are generally
+	 * dialplan functions.
+	 */
+	{ "CURL", EVENT_FLAG_SYSTEM, appdata_match },
+	{ "DB", EVENT_FLAG_SYSTEM, appdata_match },
+	{ "EVAL", EVENT_FLAG_SYSTEM, appdata_match },
+	{ "FILE", EVENT_FLAG_SYSTEM, appdata_match },
+	{ "ODBC", EVENT_FLAG_SYSTEM, appdata_match },
+	{ "REALTIME", EVENT_FLAG_SYSTEM, appdata_match },
+	{ "SHELL", EVENT_FLAG_SYSTEM, appdata_match },
+	{ NULL, 0 },
+};
+
+static int is_originate_app_permitted(const char *app, const char *data,
+	int permission)
+{
+	int i;
+
+	for (i = 0; originate_app_permissions[i].search; i++) {
+		if (originate_app_permissions[i].searchfn(app, data, originate_app_permissions[i].search)) {
+			return !!(permission & originate_app_permissions[i].permission);
+		}
+	}
+
+	return 1;
+}
+
+#ifdef TEST_FRAMEWORK
+#define ALL_PERMISSIONS (INT_MAX)
+#define NO_PERMISSIONS (0)
+AST_TEST_DEFINE(originate_permissions_test)
+{
+	enum ast_test_result_state res = AST_TEST_PASS;
+
+	switch (cmd) {
+	case TEST_INIT:
+		info->name = "originate_permissions_test";
+		info->category = "/main/manager/";
+		info->summary = "Test permissions for originate action";
+		info->description =
+			"Make sure that dialplan apps/functions that need special "
+			"permissions are prohibited if the user doesn't have the permission.";
+		return AST_TEST_NOT_RUN;
+	case TEST_EXECUTE:
+		break;
+	}
+
+	/*
+	 * Check application matching. We don't need to check every one.
+	 * The code is the same.
+	 */
+
+	ast_test_validate(test, is_originate_app_permitted("exec",
+		NULL, EVENT_FLAG_SYSTEM), "exec permission check failed");
+	ast_test_validate(test, is_originate_app_permitted("exec",
+		NULL, EVENT_FLAG_SYSTEM | EVENT_FLAG_AGI), "exec check permission failed");
+	ast_test_validate(test, is_originate_app_permitted("exec",
+		NULL, ALL_PERMISSIONS), "exec check permission failed");
+	ast_test_validate(test, !is_originate_app_permitted("exec",
+		NULL, EVENT_FLAG_AGI), "exec permission check failed");
+	ast_test_validate(test, !is_originate_app_permitted("exec",
+		NULL, EVENT_FLAG_VERBOSE), "exec permission check failed");
+	ast_test_validate(test, !is_originate_app_permitted("exec",
+		NULL, NO_PERMISSIONS), "exec permission check failed");
+
+	/*
+	 * If queue is used with the AGI parameter but without the SYSTEM or AGI
+	 * permission, it should be denied. Queue param order:
+	 * queuename,options,url,announceoverride,queuetimeoutstr,AGI,gosub,rule,position
+	 * The values of the options aren't checked. They just have to be present.
+	 */
+
+	/* AGI not specified should always be allowed */
+	ast_test_validate(test, is_originate_app_permitted("queue",
+		NULL, NO_PERMISSIONS), "Queue permission check failed");
+	ast_test_validate(test, is_originate_app_permitted("queue",
+		"somequeue,CcdHh,someURL,tt-monkeys,100,,gosub,rule,666",
+		EVENT_FLAG_ORIGINATE | EVENT_FLAG_HOOKRESPONSE ), "Queue permission check failed");
+
+	/* AGI specified with SYSTEM or AGI permission should be allowed */
+	ast_test_validate(test, is_originate_app_permitted("queue",
+		"somequeue,CcdHh,someURL,tt-monkeys,100,SomeAGIScript,gosub,rule,666",
+		EVENT_FLAG_SYSTEM | EVENT_FLAG_HOOKRESPONSE ), "Queue permission check failed");
+	ast_test_validate(test, is_originate_app_permitted("queue",
+		"somequeue,CcdHh,someURL,tt-monkeys,100,SomeAGIScript,gosub,rule,666",
+		EVENT_FLAG_AGI | EVENT_FLAG_HOOKRESPONSE ), "Queue permission check failed");
+	ast_test_validate(test, is_originate_app_permitted("queue",
+		"somequeue,CcdHh,someURL,tt-monkeys,100,SomeAGIScript,gosub,rule,666",
+		ALL_PERMISSIONS), "Queue permission check failed");
+
+	/* AGI specified without SYSTEM or AGI permission should be denied */
+	ast_test_validate(test, !is_originate_app_permitted("queue",
+		"somequeue,CcdHh,someURL,tt-monkeys,100,SomeAGIScript,gosub,rule,666",
+		NO_PERMISSIONS), "Queue permission check failed");
+	ast_test_validate(test, !is_originate_app_permitted("queue",
+		"somequeue,CcdHh,someURL,tt-monkeys,100,SomeAGIScript,gosub,rule,666",
+		EVENT_FLAG_ORIGINATE | EVENT_FLAG_HOOKRESPONSE ), "Queue permission check failed");
+
+	/*
+	 * Check appdata.  The function name can appear anywhere in appdata.
+	 */
+	ast_test_validate(test, is_originate_app_permitted("someapp",
+		"aaaDBbbb", EVENT_FLAG_SYSTEM), "exec permission check failed");
+	ast_test_validate(test, is_originate_app_permitted("someapp",
+		"aaa DB bbb", ALL_PERMISSIONS), "exec permission check failed");
+	ast_test_validate(test, !is_originate_app_permitted("someapp",
+		"aaaDBbbb", NO_PERMISSIONS), "exec permission check failed");
+	ast_test_validate(test, !is_originate_app_permitted("someapp",
+		"aaa DB bbb", NO_PERMISSIONS), "exec permission check failed");
+	/* The check is case-sensitive so although DB is a match, db isn't. */
+	ast_test_validate(test, is_originate_app_permitted("someapp",
+		"aaa db bbb", NO_PERMISSIONS), "exec permission check failed");
+
+	return res;
+}
+#undef ALL_PERMISSIONS
+#undef NO_PERMISSIONS
+#endif
+
 static int action_originate(struct mansession *s, const struct message *m)
 {
 	const char *name = astman_get_header(m, "Channel");
@@ -6235,6 +5291,8 @@ static int action_originate(struct mansession *s, const struct message *m)
 		.uniqueid = astman_get_header(m, "ChannelId"),
 		.uniqueid2 = astman_get_header(m, "OtherChannelId"),
 	};
+	const char *gosub = astman_get_header(m, "PreDialGoSub");
+
 	struct ast_variable *vars = NULL;
 	char *tech, *data;
 	char *l = NULL, *n = NULL;
@@ -6307,26 +5365,8 @@ static int action_originate(struct mansession *s, const struct message *m)
 	}
 
 	if (!ast_strlen_zero(app) && s->session) {
-		int bad_appdata = 0;
-		/* To run the System application (or anything else that goes to
-		 * shell), you must have the additional System privilege */
-		if (!(s->session->writeperm & EVENT_FLAG_SYSTEM)
-			&& (
-				strcasestr(app, "system") ||      /* System(rm -rf /)
-				                                     TrySystem(rm -rf /)       */
-				strcasestr(app, "exec") ||        /* Exec(System(rm -rf /))
-				                                     TryExec(System(rm -rf /)) */
-				strcasestr(app, "agi") ||         /* AGI(/bin/rm,-rf /)
-				                                     EAGI(/bin/rm,-rf /)       */
-				strcasestr(app, "mixmonitor") ||  /* MixMonitor(blah,,rm -rf)  */
-				strcasestr(app, "externalivr") || /* ExternalIVR(rm -rf)       */
-				strcasestr(app, "originate") ||   /* Originate(Local/1234,app,System,rm -rf) */
-				(strstr(appdata, "SHELL") && (bad_appdata = 1)) ||       /* NoOp(${SHELL(rm -rf /)})  */
-				(strstr(appdata, "EVAL") && (bad_appdata = 1))           /* NoOp(${EVAL(${some_var_containing_SHELL})}) */
-				)) {
-			char error_buf[64];
-			snprintf(error_buf, sizeof(error_buf), "Originate Access Forbidden: %s", bad_appdata ? "Data" : "Application");
-			astman_send_error(s, m, error_buf);
+		if (!is_originate_app_permitted(app, appdata, s->session->writeperm)) {
+			astman_send_error(s, m, "Originate Access Forbidden: app or data blacklisted");
 			res = 0;
 			goto fast_orig_cleanup;
 		}
@@ -6386,7 +5426,7 @@ static int action_originate(struct mansession *s, const struct message *m)
 			ast_string_field_set(fast, otherchannelid, assignedids.uniqueid2);
 			fast->vars = vars;
 			fast->cap = cap;
-			cap = NULL; /* transfered originate helper the capabilities structure.  It is now responsible for freeing it. */
+			cap = NULL; /* transferred originate helper the capabilities structure.  It is now responsible for freeing it. */
 			fast->timeout = to;
 			fast->early_media = bridge_early;
 			fast->priority = pi;
@@ -6404,10 +5444,10 @@ static int action_originate(struct mansession *s, const struct message *m)
 		ast_variables_destroy(vars);
 	} else {
 		if (exten && context && pi) {
-			res = ast_pbx_outgoing_exten(tech, cap, data, to,
+			res = ast_pbx_outgoing_exten_predial(tech, cap, data, to,
 					context, exten, pi, &reason, AST_OUTGOING_WAIT,
 					l, n, vars, account, NULL, bridge_early,
-					assignedids.uniqueid ? &assignedids : NULL);
+					assignedids.uniqueid ? &assignedids : NULL , gosub);
 			ast_variables_destroy(vars);
 		} else {
 			astman_send_error(s, m, "Originate with 'Exten' requires 'Context' and 'Priority'");
@@ -6532,6 +5572,9 @@ static int action_presencestate(struct mansession *s, const struct message *m)
 	}
 	astman_append(s, "\r\n");
 
+	ast_free(subtype);
+	ast_free(message);
+
 	return 0;
 }
 
@@ -6569,33 +5612,118 @@ static int action_timeout(struct mansession *s, const struct message *m)
 	return 0;
 }
 
-static int whitefilter_cmp_fn(void *obj, void *arg, void *data, int flags)
+/*!
+ * \brief Test eventdata against a filter entry
+ *
+ * \param entry The event_filter entry to match with
+ * \param eventdata  The data to match against
+ * \retval 0 if no match
+ * \retval 1 if match
+ */
+static int match_eventdata(struct event_filter_entry *entry, const char *eventdata)
 {
-	regex_t *regex_filter = obj;
-	const char *eventdata = arg;
-	int *result = data;
-
-	if (!regexec(regex_filter, eventdata, 0, NULL, 0)) {
-		*result = 1;
-		return (CMP_MATCH | CMP_STOP);
+	switch(entry->match_type) {
+	case FILTER_MATCH_REGEX:
+		return regexec(entry->regex_filter, eventdata, 0, NULL, 0) == 0;
+	case FILTER_MATCH_STARTS_WITH:
+		return ast_begins_with(eventdata, entry->string_filter);
+	case FILTER_MATCH_ENDS_WITH:
+		return ast_ends_with(eventdata, entry->string_filter);
+	case FILTER_MATCH_CONTAINS:
+		return strstr(eventdata, entry->string_filter) != NULL;
+	case FILTER_MATCH_EXACT:
+		return strcmp(eventdata, entry->string_filter) == 0;
+	case FILTER_MATCH_NONE:
+		return 1;
 	}
 
 	return 0;
 }
 
-static int blackfilter_cmp_fn(void *obj, void *arg, void *data, int flags)
+static int filter_cmp_fn(void *obj, void *arg, void *data, int flags)
 {
-	regex_t *regex_filter = obj;
-	const char *eventdata = arg;
+	struct eventqent *eqe = arg;
+	struct event_filter_entry *filter_entry = obj;
+	char *line_buffer_start = NULL;
+	char *line_buffer = NULL;
+	char *line = NULL;
+	int match = 0;
 	int *result = data;
 
-	if (!regexec(regex_filter, eventdata, 0, NULL, 0)) {
-		*result = 0;
-		return (CMP_MATCH | CMP_STOP);
+	if (filter_entry->event_name_hash) {
+		if (eqe->event_name_hash != filter_entry->event_name_hash) {
+			goto done;
+		}
 	}
 
-	*result = 1;
-	return 0;
+	/* We're looking at the entire event data */
+	if (!filter_entry->header_name) {
+		match = match_eventdata(filter_entry, ast_str_buffer(eqe->message));
+		goto done;
+	}
+
+	/* We're looking at a specific header */
+	line_buffer_start = ast_strdup(ast_str_buffer(eqe->message));
+	line_buffer = line_buffer_start;
+	if (!line_buffer_start) {
+		goto done;
+	}
+
+	while ((line = ast_read_line_from_buffer(&line_buffer))) {
+		if (ast_begins_with(line, filter_entry->header_name)) {
+			line += strlen(filter_entry->header_name);
+			line = ast_skip_blanks(line);
+			if (ast_strlen_zero(line)) {
+				continue;
+			}
+			match = match_eventdata(filter_entry, line);
+			if (match) {
+				ast_free(line_buffer_start);
+				line_buffer_start = NULL;
+				break;
+			}
+		}
+	}
+
+	ast_free(line_buffer_start);
+
+done:
+
+	*result = match;
+	return match ? CMP_MATCH | CMP_STOP : 0;
+}
+
+static int should_send_event(struct ao2_container *includefilters,
+	struct ao2_container *excludefilters, struct eventqent *eqe)
+{
+	int result = 0;
+
+	if (manager_debug) {
+		ast_verbose("<-- Examining AMI event (%u): -->\n%s\n", eqe->event_name_hash, ast_str_buffer(eqe->message));
+	} else {
+		ast_debug(4, "Examining AMI event (%u):\n%s\n", eqe->event_name_hash, ast_str_buffer(eqe->message));
+	}
+	if (!ao2_container_count(includefilters) && !ao2_container_count(excludefilters)) {
+		return 1; /* no filtering means match all */
+	} else if (ao2_container_count(includefilters) && !ao2_container_count(excludefilters)) {
+		/* include filters only: implied exclude all filter processed first, then include filters */
+		ao2_t_callback_data(includefilters, OBJ_NODATA, filter_cmp_fn, eqe, &result, "find filter in includefilters container");
+		return result;
+	} else if (!ao2_container_count(includefilters) && ao2_container_count(excludefilters)) {
+		/* exclude filters only: implied include all filter processed first, then exclude filters */
+		ao2_t_callback_data(excludefilters, OBJ_NODATA, filter_cmp_fn, eqe, &result, "find filter in excludefilters container");
+		return !result;
+	} else {
+		/* include and exclude filters: implied exclude all filter processed first, then include filters, and lastly exclude filters */
+		ao2_t_callback_data(includefilters, OBJ_NODATA, filter_cmp_fn, eqe, &result, "find filter in session filter container");
+		if (result) {
+			result = 0;
+			ao2_t_callback_data(excludefilters, OBJ_NODATA, filter_cmp_fn, eqe, &result, "find filter in session filter container");
+			return !result;
+		}
+	}
+
+	return result;
 }
 
 /*!
@@ -6604,24 +5732,44 @@ static int blackfilter_cmp_fn(void *obj, void *arg, void *data, int flags)
  */
 static int action_filter(struct mansession *s, const struct message *m)
 {
+	const char *match_criteria = astman_get_header(m, "MatchCriteria");
 	const char *filter = astman_get_header(m, "Filter");
 	const char *operation = astman_get_header(m, "Operation");
 	int res;
 
 	if (!strcasecmp(operation, "Add")) {
-		res = manager_add_filter(filter, s->session->whitefilters, s->session->blackfilters);
+		char *criteria;
+		int have_match = !ast_strlen_zero(match_criteria);
 
-	        if (res != FILTER_SUCCESS) {
-		        if (res == FILTER_ALLOC_FAILED) {
+		/* Create an eventfilter expression.
+		 * eventfilter[(match_criteria)]
+		 */
+		res = ast_asprintf(&criteria, "eventfilter%s%s%s",
+			S_COR(have_match, "(", ""), S_OR(match_criteria, ""),
+			S_COR(have_match, ")", ""));
+		if (res <= 0) {
+			astman_send_error(s, m, "Internal Error. Failed to allocate storage for filter type");
+			return 0;
+		}
+
+		res = manager_add_filter(criteria, filter, s->session->includefilters, s->session->excludefilters);
+		ast_free(criteria);
+		if (res != FILTER_SUCCESS) {
+			if (res == FILTER_ALLOC_FAILED) {
 				astman_send_error(s, m, "Internal Error. Failed to allocate regex for filter");
-		                return 0;
-		        } else if (res == FILTER_COMPILE_FAIL) {
-				astman_send_error(s, m, "Filter did not compile.  Check the syntax of the filter given.");
-		                return 0;
-		        } else {
+				return 0;
+			} else if (res == FILTER_COMPILE_FAIL) {
+				astman_send_error(s, m,
+					"Filter did not compile.  Check the syntax of the filter given.");
+				return 0;
+			} else if (res == FILTER_FORMAT_ERROR) {
+				astman_send_error(s, m,
+					"Filter was formatted incorrectly.  Check the syntax of the filter given.");
+				return 0;
+			} else {
 				astman_send_error(s, m, "Internal Error. Failed adding filter.");
-		                return 0;
-	                }
+				return 0;
+			}
 		}
 
 		astman_send_ack(s, m, "Success");
@@ -6635,115 +5783,721 @@ static int action_filter(struct mansession *s, const struct message *m)
 /*!
  * \brief Add an event filter to a manager session
  *
- * \param filter_pattern  Filter syntax to add, see below for syntax
- * \param whitefilters, blackfilters
+ * \param criteria See examples in manager.conf.sample
+ * \param filter_pattern  Filter pattern
+ * \param includefilters, excludefilters
  *
  * \return FILTER_ALLOC_FAILED   Memory allocation failure
  * \return FILTER_COMPILE_FAIL   If the filter did not compile
+ * \return FILTER_FORMAT_ERROR   If the criteria weren't formatted correctly
  * \return FILTER_SUCCESS        Success
  *
- * Filter will be used to match against each line of a manager event
- * Filter can be any valid regular expression
- * Filter can be a valid regular expression prefixed with !, which will add the filter as a black filter
  *
  * Examples:
- * \code
- *   filter_pattern = "Event: Newchannel"
- *   filter_pattern = "Event: New.*"
- *   filter_pattern = "!Channel: DAHDI.*"
- * \endcode
+ * See examples in manager.conf.sample
  *
  */
-static enum add_filter_result manager_add_filter(const char *filter_pattern, struct ao2_container *whitefilters, struct ao2_container *blackfilters) {
-	regex_t *new_filter = ao2_t_alloc(sizeof(*new_filter), event_filter_destructor, "event_filter allocation");
-	int is_blackfilter;
-
-	if (!new_filter) {
-		return FILTER_ALLOC_FAILED;
-	}
-
-	if (filter_pattern[0] == '!') {
-		is_blackfilter = 1;
-		filter_pattern++;
-	} else {
-		is_blackfilter = 0;
-	}
-
-	if (regcomp(new_filter, filter_pattern, REG_EXTENDED | REG_NOSUB)) {
-		ao2_t_ref(new_filter, -1, "failed to make regex");
-		return FILTER_COMPILE_FAIL;
-	}
-
-	if (is_blackfilter) {
-		ao2_t_link(blackfilters, new_filter, "link new filter into black user container");
-	} else {
-		ao2_t_link(whitefilters, new_filter, "link new filter into white user container");
-	}
-
-	ao2_ref(new_filter, -1);
-
-	return FILTER_SUCCESS;
-}
-
-static int match_filter(struct mansession *s, char *eventdata)
+static enum add_filter_result manager_add_filter(
+	const char *criteria, const char *filter_pattern,
+	struct ao2_container *includefilters, struct ao2_container *excludefilters)
 {
-	int result = 0;
+	RAII_VAR(struct event_filter_entry *, filter_entry,
+		ao2_t_alloc(sizeof(*filter_entry), event_filter_destructor, "event_filter allocation"),
+		ao2_cleanup);
+	const char *options_start = NULL;
+	SCOPE_ENTER(3, "manager_add_filter(%s, %s, %p, %p)", criteria, filter_pattern, includefilters, excludefilters);
 
-	if (manager_debug) {
-		ast_verbose("<-- Examining AMI event: -->\n%s\n", eventdata);
-	} else {
-		ast_debug(4, "Examining AMI event:\n%s\n", eventdata);
+	if (!filter_entry) {
+		SCOPE_EXIT_LOG_RTN_VALUE(FILTER_ALLOC_FAILED, LOG_WARNING, "Unable to allocate filter_entry");
 	}
-	if (!ao2_container_count(s->session->whitefilters) && !ao2_container_count(s->session->blackfilters)) {
-		return 1; /* no filtering means match all */
-	} else if (ao2_container_count(s->session->whitefilters) && !ao2_container_count(s->session->blackfilters)) {
-		/* white filters only: implied black all filter processed first, then white filters */
-		ao2_t_callback_data(s->session->whitefilters, OBJ_NODATA, whitefilter_cmp_fn, eventdata, &result, "find filter in session filter container");
-	} else if (!ao2_container_count(s->session->whitefilters) && ao2_container_count(s->session->blackfilters)) {
-		/* black filters only: implied white all filter processed first, then black filters */
-		ao2_t_callback_data(s->session->blackfilters, OBJ_NODATA, blackfilter_cmp_fn, eventdata, &result, "find filter in session filter container");
-	} else {
-		/* white and black filters: implied black all filter processed first, then white filters, and lastly black filters */
-		ao2_t_callback_data(s->session->whitefilters, OBJ_NODATA, whitefilter_cmp_fn, eventdata, &result, "find filter in session filter container");
-		if (result) {
-			result = 0;
-			ao2_t_callback_data(s->session->blackfilters, OBJ_NODATA, blackfilter_cmp_fn, eventdata, &result, "find filter in session filter container");
+
+	/*
+	 * At a minimum, criteria must be "eventfilter" but may contain additional
+	 * constraints.
+	 */
+	if (ast_strlen_zero(criteria)) {
+		SCOPE_EXIT_LOG_RTN_VALUE(FILTER_FORMAT_ERROR, LOG_WARNING, "Missing criteria");
+	}
+
+	/*
+	 * filter_pattern could be empty but it should never be NULL.
+	 */
+	if (!filter_pattern) {
+		SCOPE_EXIT_LOG_RTN_VALUE(FILTER_FORMAT_ERROR, LOG_WARNING, "Filter pattern was NULL");
+	}
+
+	/*
+	 * For a legacy filter, if the first character of filter_pattern is
+	 * '!' then it's an exclude filter.  It's also accepted as an alternative
+	 * to specifying "action(exclude)" for an advanced filter.  If
+	 * "action" is specified however, it will take precedence.
+	 */
+	if (filter_pattern[0] == '!') {
+		filter_entry->is_excludefilter = 1;
+		filter_pattern++;
+	}
+
+	/*
+	 * This is the default
+	 */
+	filter_entry->match_type = FILTER_MATCH_REGEX;
+
+	/*
+	 * If the criteria has a '(' in it, then it's an advanced filter.
+	 */
+	options_start = strstr(criteria, "(");
+
+	/*
+	 * If it's a legacy filter, there MUST be a filter pattern.
+	 */
+	if (!options_start && ast_strlen_zero(filter_pattern)) {
+		SCOPE_EXIT_LOG_RTN_VALUE(FILTER_FORMAT_ERROR, LOG_WARNING,
+			"'%s = %s': Legacy filter with no filter pattern specified\n",
+			criteria, filter_pattern);
+	}
+
+	if (options_start) {
+		/*
+		 * This is an advanced filter
+		 */
+		char *temp = ast_strdupa(options_start + 1); /* skip over the leading '(' */
+		char *saveptr = NULL;
+		char *option = NULL;
+		enum found_options {
+			action_found = (1 << 0),
+			name_found = (1 << 1),
+			header_found = (1 << 2),
+			method_found = (1 << 3),
+		};
+		enum found_options options_found = 0;
+
+		filter_entry->match_type = FILTER_MATCH_NONE;
+
+		ast_strip(temp);
+		if (ast_strlen_zero(temp) || !ast_ends_with(temp, ")")) {
+			SCOPE_EXIT_LOG_RTN_VALUE(FILTER_FORMAT_ERROR, LOG_WARNING,
+				"'%s = %s': Filter options not formatted correctly\n",
+				criteria, filter_pattern);
+		}
+
+		/*
+		 * These can actually be in any order...
+		 * action(include|exclude),name(<event_name>),header(<header_name>),method(<match_method>)
+		 * At least one of action, name, or header is required.
+		 */
+		while ((option = strtok_r(temp, " ,)", &saveptr))) {
+			if (!strncmp(option, "action", 6)) {
+				char *method = strstr(option, "(");
+				if (ast_strlen_zero(method)) {
+					SCOPE_EXIT_LOG_RTN_VALUE(FILTER_FORMAT_ERROR, LOG_WARNING, "'%s = %s': 'action' parameter not formatted correctly\n",
+						criteria, filter_pattern);
+				}
+				method++;
+				ast_strip(method);
+				if (!strcmp(method, "include")) {
+					filter_entry->is_excludefilter = 0;
+				} else if (!strcmp(method, "exclude")) {
+					filter_entry->is_excludefilter = 1;
+				} else {
+					SCOPE_EXIT_LOG_RTN_VALUE(FILTER_FORMAT_ERROR, LOG_WARNING, "'%s = %s': 'action' option '%s' is unknown\n",
+						criteria, filter_pattern, method);
+				}
+				options_found |= action_found;
+			} else if (!strncmp(option, "name", 4)) {
+				char *event_name = strstr(option, "(");
+				event_name++;
+				ast_strip(event_name);
+				if (ast_strlen_zero(event_name)) {
+					SCOPE_EXIT_LOG_RTN_VALUE(FILTER_FORMAT_ERROR, LOG_WARNING, "'%s = %s': 'name' parameter not formatted correctly\n",
+						criteria, filter_pattern);
+				}
+				filter_entry->event_name = ast_strdup(event_name);
+				filter_entry->event_name_hash = ast_str_hash(event_name);
+				options_found |= name_found;
+			} else if (!strncmp(option, "header", 6)) {
+				char *header_name = strstr(option, "(");
+				header_name++;
+				ast_strip(header_name);
+				if (ast_strlen_zero(header_name)) {
+					SCOPE_EXIT_LOG_RTN_VALUE(FILTER_FORMAT_ERROR, LOG_WARNING, "'%s = %s': 'header' parameter not formatted correctly\n",
+						criteria, filter_pattern);
+				}
+				if (!ast_ends_with(header_name, ":")) {
+					filter_entry->header_name = ast_malloc(strlen(header_name) + 2);
+					if (!filter_entry->header_name) {
+						SCOPE_EXIT_LOG_RTN_VALUE(FILTER_ALLOC_FAILED, LOG_ERROR, "Unable to allocate memory for header_name");
+					}
+					sprintf(filter_entry->header_name, "%s:", header_name); /* Safe */
+				} else {
+					filter_entry->header_name = ast_strdup(header_name);
+				}
+				options_found |= header_found;
+			} else if (!strncmp(option, "method", 6)) {
+				char *method = strstr(option, "(");
+				method++;
+				ast_strip(method);
+				if (ast_strlen_zero(method)) {
+					SCOPE_EXIT_LOG_RTN_VALUE(FILTER_FORMAT_ERROR, LOG_WARNING, "'%s = %s': 'method' parameter not formatted correctly\n",
+						criteria, filter_pattern);
+				}
+				if (!strcmp(method, "regex")) {
+					filter_entry->match_type = FILTER_MATCH_REGEX;
+				} else if (!strcmp(method, "exact")) {
+					filter_entry->match_type = FILTER_MATCH_EXACT;
+				} else if (!strcmp(method, "starts_with")) {
+					filter_entry->match_type = FILTER_MATCH_STARTS_WITH;
+				} else if (!strcmp(method, "ends_with")) {
+					filter_entry->match_type = FILTER_MATCH_ENDS_WITH;
+				} else if (!strcmp(method, "contains")) {
+					filter_entry->match_type = FILTER_MATCH_CONTAINS;
+				} else if (!strcmp(method, "none")) {
+					filter_entry->match_type = FILTER_MATCH_NONE;
+				} else {
+					SCOPE_EXIT_LOG_RTN_VALUE(FILTER_FORMAT_ERROR, LOG_WARNING, "'%s = %s': 'method' option '%s' is unknown\n",
+						criteria, filter_pattern, method);
+				}
+				options_found |= method_found;
+			} else {
+				SCOPE_EXIT_LOG_RTN_VALUE(FILTER_FORMAT_ERROR, LOG_WARNING, "'%s = %s': Filter option '%s' is unknown\n",
+					criteria, filter_pattern, option);
+			}
+			temp = NULL;
+		}
+		if (!options_found) {
+			SCOPE_EXIT_LOG_RTN_VALUE(FILTER_FORMAT_ERROR, LOG_WARNING,
+				"'%s = %s': No action, name, header, or method option found\n",
+				criteria, filter_pattern);
+		}
+		if (ast_strlen_zero(filter_pattern) && filter_entry->match_type != FILTER_MATCH_NONE) {
+			SCOPE_EXIT_LOG_RTN_VALUE(FILTER_FORMAT_ERROR, LOG_WARNING,
+				"'%s = %s': method can't be '%s' with no filter pattern\n",
+				criteria, filter_pattern, match_type_names[filter_entry->match_type]);
+		}
+		if (!ast_strlen_zero(filter_pattern) && filter_entry->match_type == FILTER_MATCH_NONE) {
+			SCOPE_EXIT_LOG_RTN_VALUE(FILTER_FORMAT_ERROR, LOG_WARNING,
+				"'%s = %s': method can't be 'none' with a filter pattern\n",
+				criteria, filter_pattern);
+		}
+		if (!(options_found & name_found) && !(options_found & header_found) &&
+			filter_entry->match_type == FILTER_MATCH_NONE) {
+			SCOPE_EXIT_LOG_RTN_VALUE(FILTER_FORMAT_ERROR, LOG_WARNING,
+				"'%s = %s': No name or header option found and no filter pattern\n",
+				criteria, filter_pattern);
 		}
 	}
 
-	return result;
+	if (!ast_strlen_zero(filter_pattern)) {
+		if (filter_entry->match_type == FILTER_MATCH_REGEX) {
+			filter_entry->regex_filter = ast_calloc(1, sizeof(regex_t));
+			if (!filter_entry->regex_filter) {
+				SCOPE_EXIT_LOG_RTN_VALUE(FILTER_ALLOC_FAILED, LOG_ERROR, "Unable to allocate memory for regex_filter");
+			}
+			if (regcomp(filter_entry->regex_filter, filter_pattern, REG_EXTENDED | REG_NOSUB)) {
+				SCOPE_EXIT_LOG_RTN_VALUE(FILTER_COMPILE_FAIL, LOG_WARNING, "Unable to compile regex filter for '%s'", filter_pattern);
+			}
+		} else {
+			filter_entry->string_filter = ast_strdup(filter_pattern);
+		}
+	}
+
+	ast_debug(2, "Event filter:\n"
+		"conf entry: %s = %s\n"
+		"event_name: %s (hash: %d)\n"
+		"test_header:  %s\n"
+		"match_type: %s\n"
+		"regex_filter: %p\n"
+		"string filter: %s\n"
+		"is excludefilter: %d\n",
+		criteria, filter_pattern,
+		S_OR(filter_entry->event_name, "<not used>"),
+		filter_entry->event_name_hash,
+		S_OR(filter_entry->header_name, "<not used>"),
+		match_type_names[filter_entry->match_type],
+		filter_entry->regex_filter,
+		filter_entry->string_filter,
+		filter_entry->is_excludefilter);
+
+	if (filter_entry->is_excludefilter) {
+		ao2_t_link(excludefilters, filter_entry, "link new filter into exclude user container");
+	} else {
+		ao2_t_link(includefilters, filter_entry, "link new filter into include user container");
+	}
+
+	SCOPE_EXIT_RTN_VALUE(FILTER_SUCCESS, "Filter added successfully");
 }
 
+#ifdef TEST_FRAMEWORK
+
+struct test_filter_data {
+	const char *criteria;
+	const char *filter;
+	enum add_filter_result expected_add_filter_result;
+	struct event_filter_entry expected_filter_entry;
+	const char *test_event_name;
+	const char *test_event_payload;
+	int expected_should_send_event;
+};
+
+static char *add_filter_result_enums[] = {
+	[FILTER_SUCCESS] = "FILTER_SUCCESS",
+	[FILTER_ALLOC_FAILED] = "FILTER_ALLOC_FAILED",
+	[FILTER_COMPILE_FAIL] = "FILTER_COMPILE_FAIL",
+	[FILTER_FORMAT_ERROR] = "FILTER_FORMAT_ERROR",
+};
+
+#define TEST_EVENT_NEWCHANNEL "Newchannel", "Event: Newchannel\r\nChannel: XXX\r\nSomeheader: YYY\r\n"
+#define TEST_EVENT_VARSET "VarSet", "Event: VarSet\r\nChannel: ABC\r\nSomeheader: XXX\r\n"
+#define TEST_EVENT_NONE "", ""
+
+static struct test_filter_data parsing_filter_tests[] = {
+	/* Valid filters */
+	{ "eventfilter", "XXX", FILTER_SUCCESS,
+		{ FILTER_MATCH_REGEX, NULL, NULL, NULL, 0, NULL, 0}, TEST_EVENT_NEWCHANNEL, 1},
+	{ "eventfilter", "!XXX", FILTER_SUCCESS,
+		{ FILTER_MATCH_REGEX, NULL, NULL, NULL, 0, NULL, 1},  TEST_EVENT_VARSET, 0},
+	{ "eventfilter(name(VarSet),method(none))", "", FILTER_SUCCESS,
+		{ FILTER_MATCH_NONE, NULL, NULL, "VarSet", 0, NULL, 0}, TEST_EVENT_VARSET, 1},
+	{ "eventfilter(name(Newchannel),method(regex))", "X[XYZ]X", FILTER_SUCCESS,
+		{ FILTER_MATCH_REGEX, NULL, NULL, "Newchannel", 0, NULL, 0}, TEST_EVENT_NEWCHANNEL, 1},
+	{ "eventfilter(name(Newchannel),method(regex))", "X[abc]X", FILTER_SUCCESS,
+		{ FILTER_MATCH_REGEX, NULL, NULL, "Newchannel", 0, NULL, 0}, TEST_EVENT_NEWCHANNEL, 0},
+	{ "eventfilter(action(exclude),name(Newchannel),method(regex))", "X[XYZ]X", FILTER_SUCCESS,
+		{ FILTER_MATCH_REGEX, NULL, NULL, "Newchannel", 0, NULL, 1}, TEST_EVENT_NEWCHANNEL, 0},
+	{ "eventfilter(action(exclude),name(Newchannel),method(regex))", "X[abc]X", FILTER_SUCCESS,
+		{ FILTER_MATCH_REGEX, NULL, NULL, "Newchannel", 0, NULL, 1}, TEST_EVENT_NEWCHANNEL, 1},
+	{ "eventfilter(action(include),name(VarSet),header(Channel),method(starts_with))", "AB", FILTER_SUCCESS,
+		{ FILTER_MATCH_STARTS_WITH, NULL, NULL, "VarSet", 0, "Channel:", 0}, TEST_EVENT_VARSET, 1},
+	{ "eventfilter(action(include),name(VarSet),header(Channel),method(ends_with))", "BC", FILTER_SUCCESS,
+		{ FILTER_MATCH_ENDS_WITH, NULL, NULL, "VarSet", 0, "Channel:", 0}, TEST_EVENT_VARSET, 1},
+	{ "eventfilter(action(include),name(VarSet),header(Channel),method(exact))", "ABC", FILTER_SUCCESS,
+		{ FILTER_MATCH_EXACT, NULL, NULL, "VarSet", 0, "Channel:", 0}, TEST_EVENT_VARSET, 1},
+	{ "eventfilter(action(include),name(VarSet),header(Channel),method(exact))", "XXX", FILTER_SUCCESS,
+		{ FILTER_MATCH_EXACT, NULL, NULL, "VarSet", 0, "Channel:", 0}, TEST_EVENT_VARSET, 0},
+	{ "eventfilter(name(VarSet),header(Channel),method(exact))", "!ZZZ", FILTER_SUCCESS,
+		{ FILTER_MATCH_EXACT, NULL, NULL, "VarSet", 0, "Channel:", 1}, TEST_EVENT_VARSET, 1},
+	{ "eventfilter(action(exclude),name(VarSet),header(Channel),method(exact))", "ZZZ", FILTER_SUCCESS,
+		{ FILTER_MATCH_EXACT, NULL, NULL, "VarSet", 0, "Channel:", 1}, TEST_EVENT_VARSET, 1},
+	{ "eventfilter(action(include),name(VarSet),header(Someheader),method(exact))", "!XXX", FILTER_SUCCESS,
+		{ FILTER_MATCH_EXACT, NULL, NULL, "VarSet", 0, "Someheader:", 0}, TEST_EVENT_VARSET, 1},
+
+	/* Invalid filters */
+	{ "eventfilter(action(include)", "", FILTER_FORMAT_ERROR, { 0, }, TEST_EVENT_NONE, 0},
+	{ "eventfilter(action(inlude)", "", FILTER_FORMAT_ERROR, { 0, }, TEST_EVENT_NONE, 0},
+	{ "eventfilter(nnnn(yyy)", "XXX", FILTER_FORMAT_ERROR, { 0, }, TEST_EVENT_NONE, 0},
+	{ "eventfilter(eader(VarSet)", "XXX", FILTER_FORMAT_ERROR, { 0, }, TEST_EVENT_NONE, 0},
+	{ "eventfilter(ethod(contains)", "XXX", FILTER_FORMAT_ERROR, { 0, }, TEST_EVENT_NONE, 0},
+	{ "eventfilter(nnnn(yyy),header(VarSet),method(contains)", "XXX", FILTER_FORMAT_ERROR, { 0, }, TEST_EVENT_NONE, 0},
+	{ "eventfilter(name(yyy),heder(VarSet),method(contains)", "XXX", FILTER_FORMAT_ERROR, { 0, }, TEST_EVENT_NONE, 0},
+	{ "eventfilter(name(yyy),header(VarSet),mehod(contains)", "XXX", FILTER_FORMAT_ERROR, { 0, }, TEST_EVENT_NONE, 0},
+	{ "eventfilter(name(yyy),header(VarSet),method(coains)", "XXX", FILTER_FORMAT_ERROR, { 0, }, TEST_EVENT_NONE, 0},
+	{ "eventfilter(method(yyy))", "XXX", FILTER_FORMAT_ERROR, { 0, }, TEST_EVENT_NONE, 0},
+	{ "eventfilter", "", FILTER_FORMAT_ERROR, { 0, }, TEST_EVENT_NONE, 0},
+	{ "eventfilter", "!", FILTER_FORMAT_ERROR, { 0, }, TEST_EVENT_NONE, 0},
+	{ "eventfilter()", "XXX", FILTER_FORMAT_ERROR, { 0, }, TEST_EVENT_NONE, 0},
+	{ "eventfilter", "XX[X", FILTER_COMPILE_FAIL, { 0, }, TEST_EVENT_NONE, 0},
+	{ "eventfilter(method(regex))", "XX[X", FILTER_COMPILE_FAIL, { 0, }, TEST_EVENT_NONE, 0},
+};
+
+/*
+ * This is a bit different than ast_strings_equal in that
+ * it will return 1 if both strings are NULL.
+ */
+static int strings_equal(const char *str1, const char *str2)
+{
+	if ((!str1 && str2) || (str1 && !str2)) {
+		return 0;
+	}
+
+	return str1 == str2 || !strcmp(str1, str2);
+}
+
+AST_TEST_DEFINE(eventfilter_test_creation)
+{
+	enum ast_test_result_state res = AST_TEST_PASS;
+	RAII_VAR(struct ao2_container *, includefilters, NULL, ao2_cleanup);
+	RAII_VAR(struct ao2_container *, excludefilters, NULL, ao2_cleanup);
+	int i = 0;
+
+	switch (cmd) {
+	case TEST_INIT:
+		info->name = "eventfilter_test_creation";
+		info->category = "/main/manager/";
+		info->summary = "Test eventfilter creation";
+		info->description =
+			"This creates various eventfilters and tests to make sure they were created successfully.";
+		return AST_TEST_NOT_RUN;
+	case TEST_EXECUTE:
+		break;
+	}
+
+	includefilters = ao2_container_alloc_list(AO2_ALLOC_OPT_LOCK_MUTEX, 0, NULL, NULL);
+	excludefilters = ao2_container_alloc_list(AO2_ALLOC_OPT_LOCK_MUTEX, 0, NULL, NULL);
+	if (!includefilters || !excludefilters) {
+		ast_test_status_update(test, "Failed to allocate filter containers.\n");
+		return AST_TEST_FAIL;
+	}
+
+	for (i = 0; i < ARRAY_LEN(parsing_filter_tests); i++) {
+		struct event_filter_entry *filter_entry;
+		enum add_filter_result add_filter_res;
+		int send_event = 0;
+		struct eventqent *eqe = NULL;
+		int include_container_count = 0;
+		int exclude_container_count = 0;
+
+		/* We need to clear the containers before each test */
+		ao2_callback(includefilters, OBJ_UNLINK | OBJ_NODATA, NULL, NULL);
+		ao2_callback(excludefilters, OBJ_UNLINK | OBJ_NODATA, NULL, NULL);
+
+		add_filter_res = manager_add_filter(parsing_filter_tests[i].criteria, parsing_filter_tests[i].filter,
+			includefilters, excludefilters);
+
+		/* If you're adding a new test, enable this to see the full results */
+#if 0
+		ast_test_debug(test, "Add filter result '%s = %s': Expected: %s  Actual: %s  %s\n",
+			parsing_filter_tests[i].criteria, parsing_filter_tests[i].filter,
+			add_filter_result_enums[parsing_filter_tests[i].expected_add_filter_result],
+			add_filter_result_enums[add_filter_res],
+			add_filter_res != parsing_filter_tests[i].expected_add_filter_result ? "FAIL" : "PASS");
+#endif
+
+		if (add_filter_res != parsing_filter_tests[i].expected_add_filter_result) {
+			ast_test_status_update(test,
+				"Unexpected add filter result '%s = %s'. Expected result: %s Actual result: %s\n",
+				parsing_filter_tests[i].criteria, parsing_filter_tests[i].filter,
+				add_filter_result_enums[parsing_filter_tests[i].expected_add_filter_result],
+				add_filter_result_enums[add_filter_res]);
+			res = AST_TEST_FAIL;
+			continue;
+		}
+
+		if (parsing_filter_tests[i].expected_add_filter_result != FILTER_SUCCESS) {
+			/*
+			 * We don't need to test filters that we know aren't going
+			 * to be parsed successfully.
+			 */
+			continue;
+		}
+
+		/* We need to set the event name hash on the test data */
+		if (parsing_filter_tests[i].expected_filter_entry.event_name) {
+			parsing_filter_tests[i].expected_filter_entry.event_name_hash =
+				ast_str_hash(parsing_filter_tests[i].expected_filter_entry.event_name);
+		}
+
+		include_container_count = ao2_container_count(includefilters);
+		exclude_container_count = ao2_container_count(excludefilters);
+
+		if (parsing_filter_tests[i].expected_filter_entry.is_excludefilter) {
+			if (exclude_container_count != 1 || include_container_count != 0) {
+				ast_test_status_update(test,
+					"Invalid container counts for exclude filter '%s = %s'. Exclude: %d Include: %d.  Should be 1 and 0\n",
+					parsing_filter_tests[i].criteria, parsing_filter_tests[i].filter,
+					exclude_container_count, include_container_count);
+				res = AST_TEST_FAIL;
+				continue;
+			}
+			/* There can only be one entry in the container so ao2_find is fine */
+			filter_entry = ao2_find(excludefilters, NULL, OBJ_SEARCH_OBJECT);
+		} else {
+			if (include_container_count != 1 || exclude_container_count != 0) {
+				ast_test_status_update(test,
+					"Invalid container counts for include filter '%s = %s'. Include: %d Exclude: %d.  Should be 1 and 0\n",
+					parsing_filter_tests[i].criteria, parsing_filter_tests[i].filter,
+					include_container_count, exclude_container_count);
+				res = AST_TEST_FAIL;
+				continue;
+			}
+			/* There can only be one entry in the container so ao2_find is fine */
+			filter_entry = ao2_find(includefilters, NULL, OBJ_SEARCH_OBJECT);
+		}
+
+		if (!filter_entry) {
+			ast_test_status_update(test,
+				"Failed to find filter entry for '%s = %s' in %s filter container\n",
+				parsing_filter_tests[i].criteria, parsing_filter_tests[i].filter,
+				parsing_filter_tests[i].expected_filter_entry.is_excludefilter ? "exclude" : "include");
+			res = AST_TEST_FAIL;
+			goto loop_cleanup;
+		}
+
+		if (filter_entry->match_type != parsing_filter_tests[i].expected_filter_entry.match_type) {
+			ast_test_status_update(test,
+				"Failed to match filter type for '%s = %s'. Expected: %s Actual: %s\n",
+				parsing_filter_tests[i].criteria, parsing_filter_tests[i].filter,
+				match_type_names[parsing_filter_tests[i].expected_filter_entry.match_type],
+				match_type_names[filter_entry->match_type]);
+			res = AST_TEST_FAIL;
+			goto loop_cleanup;
+		}
+
+		if (!strings_equal(filter_entry->event_name, parsing_filter_tests[i].expected_filter_entry.event_name)) {
+			ast_test_status_update(test,
+				"Failed to match event name for '%s = %s'. Expected: '%s' Actual: '%s'\n",
+				parsing_filter_tests[i].criteria, parsing_filter_tests[i].filter,
+				parsing_filter_tests[i].expected_filter_entry.event_name, filter_entry->event_name);
+			res = AST_TEST_FAIL;
+			goto loop_cleanup;
+		}
+
+		if (filter_entry->event_name_hash != parsing_filter_tests[i].expected_filter_entry.event_name_hash) {
+			ast_test_status_update(test,
+				"Event name hashes failed to match for '%s = %s'. Expected: %u Actual: %u\n",
+				parsing_filter_tests[i].criteria, parsing_filter_tests[i].filter,
+				parsing_filter_tests[i].expected_filter_entry.event_name_hash, filter_entry->event_name_hash);
+			res = AST_TEST_FAIL;
+			goto loop_cleanup;
+		}
+
+		if (!strings_equal(filter_entry->header_name, parsing_filter_tests[i].expected_filter_entry.header_name)) {
+			ast_test_status_update(test,
+				"Failed to match header name for '%s = %s'. Expected: '%s' Actual: '%s'\n",
+				parsing_filter_tests[i].criteria, parsing_filter_tests[i].filter,
+				parsing_filter_tests[i].expected_filter_entry.header_name, filter_entry->header_name);
+			res = AST_TEST_FAIL;
+			goto loop_cleanup;
+		}
+
+		switch (parsing_filter_tests[i].expected_filter_entry.match_type) {
+		case FILTER_MATCH_REGEX:
+			if (!filter_entry->regex_filter) {
+				ast_test_status_update(test,
+					"Failed to compile regex filter for '%s = %s'\n",
+					parsing_filter_tests[i].criteria, parsing_filter_tests[i].filter);
+				res = AST_TEST_FAIL;
+				goto loop_cleanup;
+			}
+			break;
+		case FILTER_MATCH_NONE:
+			if (filter_entry->regex_filter || !ast_strlen_zero(filter_entry->string_filter)) {
+				ast_test_status_update(test,
+					"Unexpected regex filter or string for '%s = %s' with match_type 'none'\n",
+					parsing_filter_tests[i].criteria, parsing_filter_tests[i].filter);
+				res = AST_TEST_FAIL;
+				goto loop_cleanup;
+			}
+			break;
+		case FILTER_MATCH_STARTS_WITH:
+		case FILTER_MATCH_ENDS_WITH:
+		case FILTER_MATCH_CONTAINS:
+		case FILTER_MATCH_EXACT:
+			if (filter_entry->regex_filter || ast_strlen_zero(filter_entry->string_filter)) {
+				ast_test_status_update(test,
+					"Unexpected regex filter or empty string for '%s = %s' with match_type '%s'\n",
+					parsing_filter_tests[i].criteria, parsing_filter_tests[i].filter,
+					match_type_names[parsing_filter_tests[i].expected_filter_entry.match_type]);
+				res = AST_TEST_FAIL;
+				goto loop_cleanup;
+			}
+			break;
+		default:
+			res = AST_TEST_FAIL;
+			goto loop_cleanup;
+		}
+
+		/*
+		 * This is a basic test of whether a single event matches a single filter.
+		 */
+		eqe = eventqent_alloc(parsing_filter_tests[i].test_event_name, 0);
+		if (!eqe) {
+			ast_test_status_update(test, "Failed to allocate eventqent\n");
+			res = AST_TEST_FAIL;
+			ao2_ref(filter_entry, -1);
+			break;
+		}
+		ast_str_set(&eqe->message, 0, "%s", parsing_filter_tests[i].test_event_payload);
+		send_event = should_send_event(includefilters, excludefilters, eqe);
+		if (send_event != parsing_filter_tests[i].expected_should_send_event) {
+			char *escaped = ast_escape_c_alloc(parsing_filter_tests[i].test_event_payload);
+			ast_test_status_update(test,
+				"Should send event failed to match for '%s = %s' payload '%s'. Expected: %s Actual: %s\n",
+				parsing_filter_tests[i].criteria, parsing_filter_tests[i].filter, escaped,
+				AST_YESNO(parsing_filter_tests[i].expected_should_send_event), AST_YESNO(send_event));
+			ast_free(escaped);
+			res = AST_TEST_FAIL;
+		}
+loop_cleanup:
+		ao2_cleanup(eqe);
+		ao2_cleanup(filter_entry);
+
+	}
+	ast_test_status_update(test, "Tested %d filters\n", i);
+
+	return res;
+}
+
+struct test_filter_matching {
+	const char *criteria;
+	const char *pattern;
+};
+
+/*
+ * These filters are used to test the precedence of include and exclude
+ * filters.  When there are both include and exclude filters, the include
+ * filters are matched first.  If the event doesn't match an include filter,
+ * it's discarded.  If it does match, the exclude filter list is searched and
+ * if a match is found, the event is discarded.
+ */
+
+/*
+ * The order of the filters in the array doesn't really matter.  The
+ * include and exclude filters are in separate containers and in each
+ * container, traversal stops when a match is found.
+ */
+static struct test_filter_matching filters_for_matching[] = {
+	{ "eventfilter(name(VarSet),method(none))", ""},
+	{ "eventfilter(name(Newchannel),method(regex))", "X[XYZ]X"},
+	{ "eventfilter(name(Newchannel),method(regex))", "X[abc]X"},
+	{ "eventfilter(name(Newchannel),header(Someheader),method(regex))", "ZZZ"},
+	{ "eventfilter(action(exclude),name(Newchannel),method(regex))", "X[a]X"},
+	{ "eventfilter(action(exclude),name(Newchannel),method(regex))", "X[Z]X"},
+	{ "eventfilter(action(exclude),name(VarSet),header(Channel),method(regex))", "YYY"},
+};
+
+struct test_event_matching{
+	const char *event_name;
+	const char *payload;
+	int expected_should_send_event;
+};
+
+static struct test_event_matching events_for_matching[] = {
+	{ "Newchannel", "Event: Newchannel\r\nChannel: XXX\r\nSomeheader: YYY\r\n", 1 },
+	{ "Newchannel", "Event: Newchannel\r\nChannel: XZX\r\nSomeheader: YYY\r\n", 0 },
+	{ "Newchannel", "Event: Newchannel\r\nChannel: XaX\r\nSomeheader: YYY\r\n", 0 },
+	{ "Newchannel", "Event: Newchannel\r\nChannel: XbX\r\nSomeheader: YYY\r\n", 1 },
+	{ "Newchannel", "Event: Newchannel\r\nChannel: XcX\r\nSomeheader: YYY\r\n", 1 },
+	{ "Newchannel", "Event: Newchannel\r\nChannel: YYY\r\nSomeheader: YYY\r\n", 0 },
+	{ "Newchannel", "Event: Newchannel\r\nChannel: YYY\r\nSomeheader: ZZZ\r\n", 1 },
+	{ "VarSet", "Event: VarSet\r\nChannel: XXX\r\nSomeheader: YYY\r\n", 1 },
+	{ "VarSet", "Event: VarSet\r\nChannel: YYY\r\nSomeheader: YYY\r\n", 0 },
+};
+
+AST_TEST_DEFINE(eventfilter_test_matching)
+{
+	enum ast_test_result_state res = AST_TEST_PASS;
+	RAII_VAR(struct ao2_container *, includefilters, NULL, ao2_cleanup);
+	RAII_VAR(struct ao2_container *, excludefilters, NULL, ao2_cleanup);
+	int i = 0;
+
+	switch (cmd) {
+	case TEST_INIT:
+		info->name = "eventfilter_test_matching";
+		info->category = "/main/manager/";
+		info->summary = "Test eventfilter matching";
+		info->description =
+			"This creates various eventfilters and tests to make sure they were matched successfully.";
+		return AST_TEST_NOT_RUN;
+	case TEST_EXECUTE:
+		break;
+	}
+
+	includefilters = ao2_container_alloc_list(AO2_ALLOC_OPT_LOCK_MUTEX, 0, NULL, NULL);
+	excludefilters = ao2_container_alloc_list(AO2_ALLOC_OPT_LOCK_MUTEX, 0, NULL, NULL);
+	if (!includefilters || !excludefilters) {
+		ast_test_status_update(test, "Failed to allocate filter containers.\n");
+		return AST_TEST_FAIL;
+	}
+
+	/* Load all the expected SUCCESS filters */
+	for (i = 0; i < ARRAY_LEN(filters_for_matching); i++) {
+		enum add_filter_result add_filter_res;
+
+		add_filter_res = manager_add_filter(filters_for_matching[i].criteria,
+			filters_for_matching[i].pattern, includefilters, excludefilters);
+
+		if (add_filter_res != FILTER_SUCCESS) {
+			ast_test_status_update(test,
+				"Unexpected add filter result '%s = %s'. Expected result: %s Actual result: %s\n",
+				parsing_filter_tests[i].criteria, parsing_filter_tests[i].filter,
+				add_filter_result_enums[FILTER_SUCCESS],
+				add_filter_result_enums[add_filter_res]);
+			res = AST_TEST_FAIL;
+			break;
+		}
+	}
+	ast_test_debug(test, "Loaded %d filters\n", i);
+
+	if (res != AST_TEST_PASS) {
+		return res;
+	}
+
+	/* Now test them */
+	for (i = 0; i < ARRAY_LEN(events_for_matching); i++) {
+		int send_event = 0;
+		struct eventqent *eqe = NULL;
+
+		eqe = eventqent_alloc(events_for_matching[i].event_name, 0);
+		if (!eqe) {
+			ast_test_status_update(test, "Failed to allocate eventqent\n");
+			res = AST_TEST_FAIL;
+			break;
+		}
+		ast_str_set(&eqe->message, 0, "%s", events_for_matching[i].payload);
+		send_event = should_send_event(includefilters, excludefilters, eqe);
+		if (send_event != events_for_matching[i].expected_should_send_event) {
+			char *escaped = ast_escape_c_alloc(events_for_matching[i].payload);
+			ast_test_status_update(test,
+				"Should send event failed to match for '%s'. Expected: %s Actual: %s\n",
+				escaped,
+				AST_YESNO(events_for_matching[i].expected_should_send_event), AST_YESNO(send_event));
+			ast_free(escaped);
+			res = AST_TEST_FAIL;
+		}
+		ao2_ref(eqe, -1);
+	}
+	ast_test_debug(test, "Tested %d events\n", i);
+
+	return res;
+}
+#endif
+
 /*!
- * Send any applicable events to the client listening on this socket.
- * Wait only for a finite time on each event, and drop all events whether
- * they are successfully sent or not.
+ * \brief Send any pending events to the client listening on this socket.
+ *
+ * \param s The manager session to send events for.
  */
 static int process_events(struct mansession *s)
 {
 	int ret = 0;
+	size_t events_count;
+	struct eventqent **events;
+	int i;
 
 	ao2_lock(s->session);
-	if (s->session->stream != NULL) {
-		struct eventqent *eqe = s->session->last_ev;
 
-		while ((eqe = advance_event(eqe))) {
-			if (eqe->category == EVENT_FLAG_SHUTDOWN) {
-				ast_debug(3, "Received CloseSession event\n");
-				ret = -1;
-			}
-			if (!ret && s->session->authenticated &&
-			    (s->session->readperm & eqe->category) == eqe->category &&
-			    (s->session->send_events & eqe->category) == eqe->category) {
-					if (match_filter(s, eqe->eventdata)) {
-						if (send_string(s, eqe->eventdata) < 0 || s->write_error)
-							ret = -1;	/* don't send more */
-					}
-			}
-			s->session->last_ev = eqe;
-		}
+	if (!s->session->stream) {
+		ao2_unlock(s->session);
+		return 0;
 	}
+
+	/* To reduce contention we lock only long enough to steal the events */
+	ast_mutex_lock(&s->session->pending_events_lock);
+	events_count = AST_VECTOR_SIZE(&s->session->pending_events);
+	events = AST_VECTOR_STEAL_ELEMENTS(&s->session->pending_events);
+	ast_mutex_unlock(&s->session->pending_events_lock);
+
+	for (i = 0; i < events_count; i++) {
+		struct eventqent *eqe = events[i];
+
+		if (eqe->category == EVENT_FLAG_SHUTDOWN) {
+			ast_debug(3, "Received CloseSession event\n");
+			ret = -1;
+			/* We purposely don't break here so that we drop the reference on remaining events */
+		}
+
+		if (!ret && ((s->session->send_events & eqe->category) == eqe->category) &&
+			should_send_event(s->session->includefilters, s->session->excludefilters, eqe) &&
+			(send_string(s, ast_str_buffer(eqe->message)) < 0 || s->write_error)) {
+			ret = -1;	/* don't send more */
+		}
+
+		ao2_ref(eqe, -1);
+	}
+
 	ao2_unlock(s->session);
+
+	ast_free(events);
+
 	return ret;
 }
 
@@ -6840,13 +6594,15 @@ static int action_corestatus(struct mansession *s, const struct message *m)
 			"CoreReloadDate: %s\r\n"
 			"CoreReloadTime: %s\r\n"
 			"CoreCurrentCalls: %d\r\n"
+			"CoreProcessedCalls: %d\r\n"
 			"\r\n",
 			idText,
 			startupdate,
 			startuptime,
 			reloaddate,
 			reloadtime,
-			ast_active_channels()
+			ast_active_channels(),
+			ast_processed_calls()
 			);
 	return 0;
 }
@@ -7081,6 +6837,13 @@ static int action_coreshowchannelmap(struct mansession *s, const struct message 
 		return 0;
 	}
 
+	if (ast_strlen_zero(channel_snapshot->bridge->id)) {
+		astman_send_listack(s, m, "Channel map will follow", "start");
+		astman_send_list_complete_start(s, m, "CoreShowChannelMapComplete", 0);
+		astman_send_list_complete_end(s);
+		return 0;
+	}
+
 	bridge_snapshot = ast_bridge_get_snapshot_by_uniqueid(channel_snapshot->bridge->id);
 	if (!bridge_snapshot) {
 		astman_send_listack(s, m, "Channel map will follow", "start");
@@ -7109,7 +6872,7 @@ static int action_coreshowchannelmap(struct mansession *s, const struct message 
 			"Event: CoreShowChannelMap\r\n"
 			"%s"
 			"Channel: %s\r\n"
-			"ConnectedChannel: %s\r\n\n",
+			"ConnectedChannel: %s\r\n\r\n",
 			id_text,
 			channel_name,
 			current_channel_name);
@@ -7167,17 +6930,63 @@ static int manager_modulecheck(struct mansession *s, const struct message *m)
 	return 0;
 }
 
+/**
+ * \brief Check if the given file path is in the modules dir or not
+ *
+ * \note When the module is being loaded / reloaded / unloaded, the modules dir is
+ * automatically prepended
+ *
+ * \return 1 if inside modules dir
+ * \return 0 if outside modules dir
+ * \return -1 on failure
+ */
+static int file_in_modules_dir(const char *filename)
+{
+	char *stripped_filename;
+	RAII_VAR(char *, path, NULL, ast_free);
+	RAII_VAR(char *, real_path, NULL, ast_free);
+
+	/* Don't bother checking */
+	if (live_dangerously) {
+		return 1;
+	}
+
+	stripped_filename = ast_strip(ast_strdupa(filename));
+
+	/* Always prepend the modules dir since that is what the code does for ModuleLoad */
+	if (ast_asprintf(&path, "%s/%s", ast_config_AST_MODULE_DIR, stripped_filename) == -1) {
+		return -1;
+	}
+
+	real_path = realpath(path, NULL);
+	if (!real_path) {
+		return -1;
+	}
+
+	return ast_begins_with(real_path, ast_config_AST_MODULE_DIR);
+}
+
 static int manager_moduleload(struct mansession *s, const struct message *m)
 {
 	int res;
 	const char *module = astman_get_header(m, "Module");
 	const char *loadtype = astman_get_header(m, "LoadType");
+	const char *recursive = astman_get_header(m, "Recursive");
 
 	if (!loadtype || strlen(loadtype) == 0) {
 		astman_send_error(s, m, "Incomplete ModuleLoad action.");
 	}
 	if ((!module || strlen(module) == 0) && strcasecmp(loadtype, "reload") != 0) {
 		astman_send_error(s, m, "Need module name");
+	}
+
+	res = file_in_modules_dir(module);
+	if (res == 0) {
+		astman_send_error(s, m, "Module must be in the configured modules directory.");
+		return 0;
+	} else if (res == -1) {
+		astman_send_error(s, m, "Module not found.");
+		return 0;
 	}
 
 	if (!strcasecmp(loadtype, "load")) {
@@ -7193,6 +7002,13 @@ static int manager_moduleload(struct mansession *s, const struct message *m)
 			astman_send_error(s, m, "Could not unload module.");
 		} else {
 			astman_send_ack(s, m, "Module unloaded.");
+		}
+	} else if (!strcasecmp(loadtype, "refresh")) {
+		res = ast_refresh_resource(module, AST_FORCE_SOFT, !ast_strlen_zero(recursive) && ast_true(recursive));
+		if (res) {
+			astman_send_error(s, m, "Could not refresh module.");
+		} else {
+			astman_send_ack(s, m, "Module unloaded and loaded.");
 		}
 	} else if (!strcasecmp(loadtype, "reload")) {
 		/* TODO: Unify the ack/error messages here with action_reload */
@@ -7225,8 +7041,9 @@ static int manager_moduleload(struct mansession *s, const struct message *m)
 			ast_module_reload(NULL);	/* Reload all modules */
 			astman_send_ack(s, m, "All modules reloaded");
 		}
-	} else
+	} else {
 		astman_send_error(s, m, "Incomplete ModuleLoad action.");
+	}
 	return 0;
 }
 
@@ -7397,9 +7214,9 @@ static int process_message(struct mansession *s, const struct message *m)
  * Also note that we assume output to have at least "maxlen" space.
  * \endverbatim
  */
-static int get_input(struct mansession *s, char *output)
+static int get_input(struct mansession *s, struct pollfd *pfds, char *output)
 {
-	int res, x;
+	int res = 0, x;
 	int maxlen = sizeof(s->session->inbuf) - 1;
 	char *src = s->session->inbuf;
 	int timeout = -1;
@@ -7449,43 +7266,51 @@ static int get_input(struct mansession *s, char *output)
 			}
 		}
 
-		ast_mutex_lock(&s->session->notify_lock);
-		if (s->session->pending_event) {
-			s->session->pending_event = 0;
-			ast_mutex_unlock(&s->session->notify_lock);
-			return 0;
+		res = ast_poll(pfds, 2, timeout);
+
+		/* If polling resulted in an error, break out of the loop */
+		if (res < 0) {
+			/* If in reality we were interrupted, iterate again */
+			if (errno == EINTR || errno == EAGAIN) {
+				continue;
+			}
+
+			ast_log(LOG_WARNING, "poll() returned error: %s\n", strerror(errno));
+			return -1;
+		} else if (!res) {
+			/* If nothing happened we loop again */
+			continue;
 		}
-		s->session->waiting_thread = pthread_self();
-		ast_mutex_unlock(&s->session->notify_lock);
 
-		res = ast_wait_for_input(ast_iostream_get_fd(s->session->stream), timeout);
+		if (pfds[1].revents) {
+			/* There are pending events to send, or this session has been kicked */
+			if (s->session->kicked) {
+				ast_debug(1, "Manager session has been kicked\n");
+				return -1;
+			}
+			ast_alertpipe_read(s->session->alert_pipe);
 
-		ast_mutex_lock(&s->session->notify_lock);
-		s->session->waiting_thread = AST_PTHREADT_NULL;
-		ast_mutex_unlock(&s->session->notify_lock);
-	}
-	if (res < 0) {
-		/* If we get a signal from some other thread (typically because
-		 * there are new events queued), return 0 to notify the caller.
-		 */
-		if (errno == EINTR || errno == EAGAIN) {
-			return 0;
+			if (process_events(s)) {
+				return -1;
+			}
 		}
-		ast_log(LOG_WARNING, "poll() returned error: %s\n", strerror(errno));
-		return -1;
+
+		if (pfds[0].revents) {
+			ao2_lock(s->session);
+			res = ast_iostream_read(s->session->stream, src + s->session->inlen, maxlen - s->session->inlen);
+			if (res < 1) {
+				res = -1;	/* error return */
+			} else {
+				s->session->inlen += res;
+				src[s->session->inlen] = '\0';
+				res = 0;
+			}
+			ao2_unlock(s->session);
+			return res;
+		}
 	}
 
-	ao2_lock(s->session);
-	res = ast_iostream_read(s->session->stream, src + s->session->inlen, maxlen - s->session->inlen);
-	if (res < 1) {
-		res = -1;	/* error return */
-	} else {
-		s->session->inlen += res;
-		src[s->session->inlen] = '\0';
-		res = 0;
-	}
-	ao2_unlock(s->session);
-	return res;
+	return 0;
 }
 
 /*!
@@ -7521,15 +7346,18 @@ static int do_message(struct mansession *s)
 	int res;
 	int hdr_loss;
 	time_t now;
+	struct pollfd pfds[2];
+
+	/* TCP based manager never has the underlying stream change, so we can setup the pollfd once */
+	memset(pfds, 0, sizeof(pfds));
+	pfds[0].fd = ast_iostream_get_fd(s->session->stream);
+	pfds[0].events = POLLIN | POLLPRI;
+	pfds[1].fd = ast_alertpipe_readfd(s->session->alert_pipe);
+	pfds[1].events = POLLIN | POLLPRI;
 
 	hdr_loss = 0;
 	for (;;) {
-		/* Check if any events are pending and do them if needed */
-		if (process_events(s)) {
-			res = -1;
-			break;
-		}
-		res = get_input(s, header_buf);
+		res = get_input(s, pfds, header_buf);
 		if (res == 0) {
 			/* No input line received. */
 			if (!s->session->authenticated) {
@@ -7608,17 +7436,15 @@ static void *session_do(void *data)
 	};
 	int res;
 	int arg = 1;
-	struct ast_sockaddr ser_remote_address_tmp;
 
+	/* If this session would exceed the auth limit, reject it immediately */
 	if (ast_atomic_fetchadd_int(&unauth_sessions, +1) >= authlimit) {
 		ast_atomic_fetchadd_int(&unauth_sessions, -1);
 		goto done;
 	}
 
-	ast_sockaddr_copy(&ser_remote_address_tmp, &ser->remote_address);
-	session = build_mansession(&ser_remote_address_tmp);
-
-	if (session == NULL) {
+	session = build_mansession(&ser->remote_address, 1);
+	if (!session) {
 		ast_atomic_fetchadd_int(&unauth_sessions, -1);
 		goto done;
 	}
@@ -7632,17 +7458,13 @@ static void *session_do(void *data)
 	ast_iostream_nonblock(ser->stream);
 
 	ao2_lock(session);
-	/* Hook to the tail of the event queue */
-	session->last_ev = grab_last();
 
 	ast_mutex_init(&s.lock);
 
 	/* these fields duplicate those in the 'ser' structure */
 	session->stream = s.stream = ser->stream;
-	ast_sockaddr_copy(&session->addr, &ser_remote_address_tmp);
+	ast_sockaddr_copy(&session->addr, &ser->remote_address);
 	s.session = session;
-
-	AST_LIST_HEAD_INIT_NOLOCK(&session->datastores);
 
 	if(time(&session->authstart) == -1) {
 		ast_log(LOG_ERROR, "error executing time(): %s; disconnecting client\n", strerror(errno));
@@ -7664,7 +7486,7 @@ static void *session_do(void *data)
 
 	astman_append(&s, "Asterisk Call Manager/%s\r\n", AMI_VERSION);	/* welcome prompt */
 	for (;;) {
-		if ((res = do_message(&s)) < 0 || s.write_error) {
+		if ((res = do_message(&s)) < 0 || s.write_error || session->kicked) {
 			break;
 		}
 		if (session->authenticated) {
@@ -7674,7 +7496,7 @@ static void *session_do(void *data)
 	/* session is over, explain why and terminate */
 	if (session->authenticated) {
 		if (manager_displayconnects(session)) {
-			ast_verb(2, "Manager '%s' logged off from %s\n", session->username, ast_sockaddr_stringify_addr(&session->addr));
+			ast_verb(2, "Manager '%s' %s from %s\n", session->username, session->kicked ? "kicked" : "logged off", ast_sockaddr_stringify_addr(&session->addr));
 		}
 	} else {
 		ast_atomic_fetchadd_int(&unauth_sessions, -1);
@@ -7707,8 +7529,20 @@ static int purge_sessions(int n_max)
 	}
 	i = ao2_iterator_init(sessions, 0);
 	ao2_ref(sessions, -1);
-	while ((session = ao2_iterator_next(&i)) && n_max > 0) {
-		ao2_lock(session);
+
+	/* The order of operations is significant */
+	while (n_max > 0 && (session = ao2_iterator_next(&i))) {
+		/*
+		 * This runs in the AMI accept thread. Only HTTP sessions have a
+		 * session timeout, so skip non-HTTP sessions (managerid of zero)
+		 * without taking their lock. If an HTTP session is locked by another
+		 * thread, skip it rather than stall new connections; cleanup is
+		 * opportunistic and it will be examined again on a later pass.
+		 */
+		if (!session->managerid || ao2_trylock(session)) {
+			unref_mansession(session);
+			continue;
+		}
 		if (session->sessiontimeout && (now > session->sessiontimeout) && !session->inuse) {
 			if (session->authenticated
 				&& VERBOSITY_ATLEAST(2)
@@ -7729,32 +7563,52 @@ static int purge_sessions(int n_max)
 	return purged;
 }
 
-/*! \brief
- * events are appended to a queue from where they
- * can be dispatched to clients.
+/*!
+ * \brief Destructor for manager event message
+ *
+ * \param obj The event message to free
  */
-static int append_event(const char *str, int category)
+static void eventqent_destructor(void *obj)
 {
-	struct eventqent *tmp = ast_malloc(sizeof(*tmp) + strlen(str));
-	static int seq;	/* sequence number */
+	struct eventqent *event = obj;
 
-	if (!tmp) {
-		return -1;
+	ast_free(event->message);
+}
+
+/*! \brief Initial size of the manager event message buffer */
+#define MANAGER_EVENT_BUF_INITSIZE   256
+
+/*!
+ * \brief Allocate a manager event
+ *
+ * \param event_name The name of the event
+ * \param category The category of the event
+ *
+ * \return non-NULL on success, NULL on failure
+ */
+static struct eventqent *eventqent_alloc(const char *event_name, int category)
+{
+	struct eventqent *event;
+
+	event = ao2_alloc_options(sizeof(*event), eventqent_destructor, AO2_ALLOC_OPT_LOCK_NOLOCK);
+	if (!event) {
+		return NULL;
 	}
 
-	/* need to init all fields, because ast_malloc() does not */
-	tmp->usecount = 0;
-	tmp->category = category;
-	tmp->seq = ast_atomic_fetchadd_int(&seq, 1);
-	tmp->tv = ast_tvnow();
-	AST_RWLIST_NEXT(tmp, eq_next) = NULL;
-	strcpy(tmp->eventdata, str);
+	event->category = category;
+	event->event_name_hash = ast_str_hash(event_name);
 
-	AST_RWLIST_WRLOCK(&all_events);
-	AST_RWLIST_INSERT_TAIL(&all_events, tmp, eq_next);
-	AST_RWLIST_UNLOCK(&all_events);
+	/*
+	 * This event will most likely be queued to at least one session so we do message
+	 * creation directly inside the event to avoid having to duplicate the string.
+	 */
+	event->message = ast_str_create(MANAGER_EVENT_BUF_INITSIZE);
+	if (!event->message) {
+		ao2_ref(event, -1);
+		return NULL;
+	}
 
-	return 0;
+	return event;
 }
 
 static void append_channel_vars(struct ast_str **pbuf, struct ast_channel *chan)
@@ -7773,14 +7627,10 @@ static void append_channel_vars(struct ast_str **pbuf, struct ast_channel *chan)
 	ao2_ref(vars, -1);
 }
 
-/* XXX see if can be moved inside the function */
-AST_THREADSTORAGE(manager_event_buf);
-#define MANAGER_EVENT_BUF_INITSIZE   256
-
 static int __attribute__((format(printf, 9, 0))) __manager_event_sessions_va(
 	struct ao2_container *sessions,
 	int category,
-	const char *event,
+	const char *event_name,
 	int chancount,
 	struct ast_channel **chans,
 	const char *file,
@@ -7789,83 +7639,89 @@ static int __attribute__((format(printf, 9, 0))) __manager_event_sessions_va(
 	const char *fmt,
 	va_list ap)
 {
+	struct eventqent *event;
 	struct ast_str *auth = ast_str_alloca(MAX_AUTH_PERM_STRING);
 	const char *cat_str;
-	struct timeval now;
-	struct ast_str *buf;
 	int i;
 
 	if (!ast_strlen_zero(manager_disabledevents)) {
-		if (ast_in_delimited_string(event, manager_disabledevents, ',')) {
-			ast_debug(3, "AMI Event '%s' is globally disabled, skipping\n", event);
+		if (ast_in_delimited_string(event_name, manager_disabledevents, ',')) {
+			ast_debug(3, "AMI Event '%s' is globally disabled, skipping\n", event_name);
 			/* Event is globally disabled */
 			return -1;
 		}
 	}
 
-	buf = ast_str_thread_get(&manager_event_buf, MANAGER_EVENT_BUF_INITSIZE);
-	if (!buf) {
+	event = eventqent_alloc(event_name, category);
+	if (!event) {
 		return -1;
 	}
 
 	cat_str = authority_to_str(category, &auth);
-	ast_str_set(&buf, 0,
+	ast_str_set(&event->message, 0,
 		"Event: %s\r\n"
 		"Privilege: %s\r\n",
-		event, cat_str);
+		event_name, cat_str);
 
 	if (timestampevents) {
+		struct timeval now;
+
 		now = ast_tvnow();
-		ast_str_append(&buf, 0,
+		ast_str_append(&event->message, 0,
 			"Timestamp: %ld.%06lu\r\n",
 			(long)now.tv_sec, (unsigned long) now.tv_usec);
 	}
 	if (manager_debug) {
 		static int seq;
 
-		ast_str_append(&buf, 0,
+		ast_str_append(&event->message, 0,
 			"SequenceNumber: %d\r\n",
 			ast_atomic_fetchadd_int(&seq, 1));
-		ast_str_append(&buf, 0,
+		ast_str_append(&event->message, 0,
 			"File: %s\r\n"
 			"Line: %d\r\n"
 			"Func: %s\r\n",
 			file, line, func);
 	}
 	if (!ast_strlen_zero(ast_config_AST_SYSTEM_NAME)) {
-		ast_str_append(&buf, 0,
+		ast_str_append(&event->message, 0,
 			"SystemName: %s\r\n",
 			ast_config_AST_SYSTEM_NAME);
 	}
 
-	ast_str_append_va(&buf, 0, fmt, ap);
+	ast_str_append_va(&event->message, 0, fmt, ap);
 	for (i = 0; i < chancount; i++) {
-		append_channel_vars(&buf, chans[i]);
+		append_channel_vars(&event->message, chans[i]);
 	}
 
-	ast_str_append(&buf, 0, "\r\n");
-
-	append_event(ast_str_buffer(buf), category);
+	ast_str_append(&event->message, 0, "\r\n");
 
 	/* Wake up any sleeping sessions */
 	if (sessions) {
 		struct ao2_iterator iter;
 		struct mansession_session *session;
 
+		/*
+		 * This purposely does not hold the session lock while checking send_events, as it
+		 * could block for a long period of time. We also do a second check in the consumer
+		 * of the pending_events queue such that if an event is added to the queue which should no
+		 * longer be sent to the session it won't be.
+		 */
 		iter = ao2_iterator_init(sessions, 0);
 		while ((session = ao2_iterator_next(&iter))) {
-			ast_mutex_lock(&session->notify_lock);
-			if (session->waiting_thread != AST_PTHREADT_NULL) {
-				pthread_kill(session->waiting_thread, SIGURG);
-			} else {
-				/* We have an event to process, but the mansession is
-				 * not waiting for it. We still need to indicate that there
-				 * is an event waiting so that get_input processes the pending
-				 * event instead of polling.
-				 */
-				session->pending_event = 1;
+			if (category == EVENT_FLAG_SHUTDOWN ||
+				(session->send_events & category) == category) {
+				ast_mutex_lock(&session->pending_events_lock);
+				if (!AST_VECTOR_APPEND(&session->pending_events, ao2_bump(event))) {
+					if (AST_VECTOR_SIZE(&session->pending_events) == 1) {
+						/* If this is the first event, wake up the session */
+						session_notify(session);
+					}
+				} else {
+					ao2_ref(event, -1);
+				}
+				ast_mutex_unlock(&session->pending_events_lock);
 			}
-			ast_mutex_unlock(&session->notify_lock);
 			unref_mansession(session);
 		}
 		ao2_iterator_destroy(&iter);
@@ -7876,10 +7732,12 @@ static int __attribute__((format(printf, 9, 0))) __manager_event_sessions_va(
 
 		AST_RWLIST_RDLOCK(&manager_hooks);
 		AST_RWLIST_TRAVERSE(&manager_hooks, hook, list) {
-			hook->helper(category, event, ast_str_buffer(buf));
+			hook->helper(category, event_name, ast_str_buffer(event->message));
 		}
 		AST_RWLIST_UNLOCK(&manager_hooks);
 	}
+
+	ao2_ref(event, -1);
 
 	return 0;
 }
@@ -7900,8 +7758,8 @@ static int __attribute__((format(printf, 9, 0))) __manager_event_sessions(
 	int res;
 
 	va_start(ap, fmt);
-	res = __manager_event_sessions_va(sessions, category, event, chancount, chans,
-		file, line, func, fmt, ap);
+	res = __manager_event_sessions_va(sessions, category, event,
+		chancount, chans, file, line, func, fmt, ap);
 	va_end(ap);
 	return res;
 }
@@ -8070,6 +7928,16 @@ int ast_manager_register2(const char *action, int auth, int (*func)(struct manse
 		return -1;
 	}
 
+	if (ast_string_field_init_extended(cur, since)) {
+		ao2_t_ref(cur, -1, "action object creation failed");
+		return -1;
+	}
+
+	if (ast_string_field_init_extended(cur, provided_by)) {
+		ao2_t_ref(cur, -1, "action object creation failed");
+		return -1;
+	}
+
 	cur->action = action;
 	cur->authority = auth;
 	cur->func = func;
@@ -8078,8 +7946,16 @@ int ast_manager_register2(const char *action, int auth, int (*func)(struct manse
 	if (ast_strlen_zero(synopsis) && ast_strlen_zero(description)) {
 		char *tmpxml;
 
+		tmpxml = ast_xmldoc_build_since("manager", action, NULL);
+		ast_string_field_set(cur, since, tmpxml);
+		ast_free(tmpxml);
+
 		tmpxml = ast_xmldoc_build_synopsis("manager", action, NULL);
 		ast_string_field_set(cur, synopsis, tmpxml);
+		ast_free(tmpxml);
+
+		tmpxml = ast_xmldoc_build_provided_by("manager", action, NULL);
+		ast_string_field_set(cur, provided_by, tmpxml);
 		ast_free(tmpxml);
 
 		tmpxml = ast_xmldoc_build_syntax("manager", action, NULL);
@@ -8619,13 +8495,12 @@ static int generic_http_callback(struct ast_tcptls_session_instance *ser,
 		/* Create new session.
 		 * While it is not in the list we don't need any locking
 		 */
-		if (!(session = build_mansession(remote_address))) {
+		if (!(session = build_mansession(remote_address, 0))) {
 			ast_http_request_close_on_completion(ser);
 			ast_http_error(ser, 500, "Server Error", "Internal Server Error (out of memory)");
 			return 0;
 		}
 		ao2_lock(session);
-		session->send_events = 0;
 		session->inuse = 1;
 		/*!
 		 * \note There is approximately a 1 in 1.8E19 chance that the following
@@ -8635,8 +8510,6 @@ static int generic_http_callback(struct ast_tcptls_session_instance *ser,
 		 */
 		while ((session->managerid = ast_random() ^ (unsigned long) session) == 0) {
 		}
-		session->last_ev = grab_last();
-		AST_LIST_HEAD_INIT_NOLOCK(&session->datastores);
 	}
 	ao2_unlock(session);
 
@@ -8759,11 +8632,11 @@ static int generic_http_callback(struct ast_tcptls_session_instance *ser,
 			blastaway = 1;
 		} else {
 			ast_debug(1, "Need destroy, but can't do it yet!\n");
-			ast_mutex_lock(&session->notify_lock);
-			if (session->waiting_thread != AST_PTHREADT_NULL) {
-				pthread_kill(session->waiting_thread, SIGURG);
+			ast_mutex_lock(&session->http_thread_lock);
+			if (session->http_thread != AST_PTHREADT_NULL) {
+				pthread_kill(session->http_thread, SIGURG);
 			}
-			ast_mutex_unlock(&session->notify_lock);
+			ast_mutex_unlock(&session->http_thread_lock);
 			session->inuse--;
 		}
 	} else {
@@ -8868,7 +8741,7 @@ static int auth_http_callback(struct ast_tcptls_session_instance *ser,
 	user = get_manager_by_name_locked(d.username);
 	if(!user) {
 		AST_RWLIST_UNLOCK(&users);
-		ast_log(LOG_NOTICE, "%s tried to authenticate with nonexistent user '%s'\n", ast_sockaddr_stringify_addr(&session->addr), d.username);
+		ast_log(LOG_NOTICE, "%s tried to authenticate with nonexistent user '%s'\n", ast_sockaddr_stringify_addr(remote_address), d.username);
 		nonce = 0;
 		goto out_401;
 	}
@@ -8876,7 +8749,7 @@ static int auth_http_callback(struct ast_tcptls_session_instance *ser,
 	/* --- We have User for this auth, now check ACL */
 	if (user->acl && !ast_apply_acl(user->acl, remote_address, "Manager User ACL:")) {
 		AST_RWLIST_UNLOCK(&users);
-		ast_log(LOG_NOTICE, "%s failed to pass IP ACL as '%s'\n", ast_sockaddr_stringify_addr(&session->addr), d.username);
+		ast_log(LOG_NOTICE, "%s failed to pass IP ACL as '%s'\n", ast_sockaddr_stringify_addr(remote_address), d.username);
 		ast_http_request_close_on_completion(ser);
 		ast_http_error(ser, 403, "Permission denied", "Permission denied");
 		return 0;
@@ -8935,7 +8808,7 @@ static int auth_http_callback(struct ast_tcptls_session_instance *ser,
 		 * Create new session.
 		 * While it is not in the list we don't need any locking
 		 */
-		if (!(session = build_mansession(remote_address))) {
+		if (!(session = build_mansession(remote_address, 0))) {
 			ast_http_request_close_on_completion(ser);
 			ast_http_error(ser, 500, "Server Error", "Internal Server Error (out of memory)");
 			return 0;
@@ -8944,8 +8817,6 @@ static int auth_http_callback(struct ast_tcptls_session_instance *ser,
 
 		ast_copy_string(session->username, u_username, sizeof(session->username));
 		session->managerid = nonce;
-		session->last_ev = grab_last();
-		AST_LIST_HEAD_INIT_NOLOCK(&session->datastores);
 
 		session->readperm = u_readperm;
 		session->writeperm = u_writeperm;
@@ -9330,7 +9201,6 @@ static void purge_old_stuff(void *data)
 	} else {
 		ser->poll_timeout = 5000;
 	}
-	purge_events();
 }
 
 static struct ast_tls_config ami_tls_cfg;
@@ -9400,21 +9270,32 @@ static char *handle_manager_show_settings(struct ast_cli_entry *e, int cmd, stru
 
 #ifdef AST_XML_DOCS
 
-static int ast_xml_doc_item_cmp_fn(const void *a, const void *b)
+/* Sort function for ast_xml_doc_item by name field */
+AO2_STRING_FIELD_SORT_FN(ast_xml_doc_item, name);
+
+static int event_max_name_len_cb(void *obj, void *arg, void *data, int flags)
 {
-	struct ast_xml_doc_item **item_a = (struct ast_xml_doc_item **)a;
-	struct ast_xml_doc_item **item_b = (struct ast_xml_doc_item **)b;
-	return strcmp((*item_a)->name, (*item_b)->name);
+	struct ast_xml_doc_item *item = obj;
+	int *max_len = data;
+	int len = strlen(item->name);
+
+	if (len > *max_len) {
+		*max_len = len;
+	}
+
+	return 0;
 }
 
 static char *handle_manager_show_events(struct ast_cli_entry *e, int cmd, struct ast_cli_args *a)
 {
 	struct ao2_container *events;
-	struct ao2_iterator *it_events;
+	struct ao2_container *sorted_events;
+	struct ao2_iterator it_events;
 	struct ast_xml_doc_item *item;
-	struct ast_xml_doc_item **items;
 	struct ast_str *buffer;
-	int i = 0, totalitems = 0;
+	int col = 0;
+	int maxlen = 0;
+	const char *dashes = "--------------------------------------------------------------------------------";
 
 	switch (cmd) {
 	case CLI_INIT:
@@ -9443,46 +9324,42 @@ static char *handle_manager_show_events(struct ast_cli_entry *e, int cmd, struct
 	}
 
 	ao2_lock(events);
-	if (!(it_events = ao2_callback(events, OBJ_MULTIPLE | OBJ_NOLOCK, NULL, NULL))) {
+	sorted_events = ao2_container_alloc_rbtree(AO2_ALLOC_OPT_LOCK_NOLOCK,
+		AO2_CONTAINER_ALLOC_OPT_DUPS_REPLACE,
+		ast_xml_doc_item_sort_fn, NULL);
+	if (!sorted_events) {
 		ao2_unlock(events);
-		ast_log(AST_LOG_ERROR, "Unable to create iterator for events container\n");
+		ast_log(AST_LOG_ERROR, "Unable to create sorted container for events\n");
 		ast_free(buffer);
 		ao2_ref(events, -1);
 		return CLI_SUCCESS;
 	}
-	if (!(items = ast_calloc(sizeof(struct ast_xml_doc_item *), ao2_container_count(events)))) {
-		ao2_unlock(events);
-		ast_log(AST_LOG_ERROR, "Unable to create temporary sorting array for events\n");
-		ao2_iterator_destroy(it_events);
-		ast_free(buffer);
-		ao2_ref(events, -1);
-		return CLI_SUCCESS;
-	}
+	ao2_container_dup(sorted_events, events, 0);
 	ao2_unlock(events);
+	ao2_ref(events, -1);
 
-	while ((item = ao2_iterator_next(it_events))) {
-		items[totalitems++] = item;
-		ao2_ref(item, -1);
-	}
-
-	qsort(items, totalitems, sizeof(struct ast_xml_doc_item *), ast_xml_doc_item_cmp_fn);
+	ao2_callback_data(sorted_events, OBJ_NODATA, event_max_name_len_cb, NULL, &maxlen);
+	it_events = ao2_iterator_init(sorted_events, AO2_ITERATOR_DONTLOCK);
 
 	ast_cli(a->fd, "Events:\n");
-	ast_cli(a->fd, "  --------------------  --------------------  --------------------  \n");
-	for (i = 0; i < totalitems; i++) {
-		ast_str_append(&buffer, 0, "  %-20.20s", items[i]->name);
-		if ((i + 1) % 3 == 0) {
+	ast_cli(a->fd, "  %.*s  %.*s  %.*s  \n", maxlen, dashes, maxlen, dashes, maxlen, dashes);
+
+	while ((item = ao2_iterator_next(&it_events))) {
+		ast_str_append(&buffer, 0, "  %-*s", maxlen, item->name);
+		if (++col % 3 == 0) {
 			ast_cli(a->fd, "%s\n", ast_str_buffer(buffer));
 			ast_str_set(&buffer, 0, "%s", "");
 		}
-	}
-	if ((i + 1) % 3 != 0) {
+		ao2_ref(item, -1);
+ 	}
+	ao2_iterator_destroy(&it_events);
+
+	if (col % 3 != 0) {
 		ast_cli(a->fd, "%s\n", ast_str_buffer(buffer));
 	}
+	ast_cli(a->fd, "\n%d events registered.\n", col);
 
-	ao2_iterator_destroy(it_events);
-	ast_free(items);
-	ao2_ref(events, -1);
+	ao2_ref(sorted_events, -1);
 	ast_free(buffer);
 
 	return CLI_SUCCESS;
@@ -9490,39 +9367,54 @@ static char *handle_manager_show_events(struct ast_cli_entry *e, int cmd, struct
 
 static void print_event_instance(struct ast_cli_args *a, struct ast_xml_doc_item *instance)
 {
-	char syntax_title[64], description_title[64], synopsis_title[64], seealso_title[64], arguments_title[64];
+	char *since, *syntax, *provided_by, *description, *synopsis, *seealso, *arguments;
 
-	term_color(synopsis_title, "[Synopsis]\n", COLOR_MAGENTA, 0, 40);
-	term_color(description_title, "[Description]\n", COLOR_MAGENTA, 0, 40);
-	term_color(syntax_title, "[Syntax]\n", COLOR_MAGENTA, 0, 40);
-	term_color(seealso_title, "[See Also]\n", COLOR_MAGENTA, 0, 40);
-	term_color(arguments_title, "[Arguments]\n", COLOR_MAGENTA, 0, 40);
+	synopsis = ast_xmldoc_printable(AS_OR(instance->synopsis, "Not available"), 1);
+	provided_by = ast_xmldoc_printable(AS_OR(instance->provided_by, "Not available"), 1);
+	since = ast_xmldoc_printable(AS_OR(instance->since, "Not available"), 1);
+	description = ast_xmldoc_printable(AS_OR(instance->description, "Not available"), 1);
+	syntax = ast_xmldoc_printable(AS_OR(instance->syntax, "Not available"), 1);
+	arguments = ast_xmldoc_printable(AS_OR(instance->arguments, "Not available"), 1);
+	seealso = ast_xmldoc_printable(AS_OR(instance->seealso, "Not available"), 1);
 
-	if (!ast_strlen_zero(ast_str_buffer(instance->synopsis))) {
-		char *synopsis = ast_xmldoc_printable(ast_str_buffer(instance->synopsis), 1);
-		ast_cli(a->fd, "%s%s\n\n", synopsis_title, synopsis);
-		ast_free(synopsis);
+	if (!synopsis || !provided_by || !since || !description || !syntax || !arguments || !seealso) {
+		ast_cli(a->fd, "Error: Memory allocation failed\n");
+		goto free_docs;
 	}
-	if (!ast_strlen_zero(ast_str_buffer(instance->syntax))) {
-		char *syntax = ast_xmldoc_printable(ast_str_buffer(instance->syntax), 1);
-		ast_cli(a->fd, "%s%s\n\n", syntax_title, syntax);
-		ast_free(syntax);
-	}
-	if (!ast_strlen_zero(ast_str_buffer(instance->description))) {
-		char *description = ast_xmldoc_printable(ast_str_buffer(instance->description), 1);
-		ast_cli(a->fd, "%s%s\n\n", description_title, description);
-		ast_free(description);
-	}
-	if (!ast_strlen_zero(ast_str_buffer(instance->arguments))) {
-		char *arguments = ast_xmldoc_printable(ast_str_buffer(instance->arguments), 1);
-		ast_cli(a->fd, "%s%s\n\n", arguments_title, arguments);
-		ast_free(arguments);
-	}
-	if (!ast_strlen_zero(ast_str_buffer(instance->seealso))) {
-		char *seealso = ast_xmldoc_printable(ast_str_buffer(instance->seealso), 1);
-		ast_cli(a->fd, "%s%s\n\n", seealso_title, seealso);
-		ast_free(seealso);
-	}
+
+	ast_cli(a->fd, "\n"
+		"%s  -= Info about Manager Event '%s' =- %s\n\n"
+		COLORIZE_FMT "\n"
+		"%s\n\n"
+		COLORIZE_FMT "\n"
+		"%s\n\n"
+		COLORIZE_FMT "\n"
+		"%s\n\n"
+		COLORIZE_FMT "\n"
+		"%s\n\n"
+		COLORIZE_FMT "\n"
+		"%s\n\n"
+		COLORIZE_FMT "\n"
+		"%s\n\n"
+		COLORIZE_FMT "\n"
+		"%s\n\n",
+		ast_term_color(COLOR_MAGENTA, 0), instance->name, ast_term_reset(),
+		COLORIZE(COLOR_MAGENTA, 0, "[Synopsis]"), synopsis,
+		COLORIZE(COLOR_MAGENTA, 0, "[Provided By]"), provided_by,
+		COLORIZE(COLOR_MAGENTA, 0, "[Since]"), since,
+		COLORIZE(COLOR_MAGENTA, 0, "[Description]"), description,
+		COLORIZE(COLOR_MAGENTA, 0, "[Syntax]"), syntax,
+		COLORIZE(COLOR_MAGENTA, 0, "[Arguments]"), arguments,
+		COLORIZE(COLOR_MAGENTA, 0, "[See Also]"), seealso
+		);
+
+free_docs:
+	ast_free(synopsis);
+	ast_free(since);
+	ast_free(description);
+	ast_free(syntax);
+	ast_free(arguments);
+	ast_free(seealso);
 }
 
 static char *handle_manager_show_event(struct ast_cli_entry *e, int cmd, struct ast_cli_args *a)
@@ -9591,7 +9483,7 @@ static struct ast_cli_entry cli_manager[] = {
 	AST_CLI_DEFINE(handle_showmancmd, "Show a manager interface command"),
 	AST_CLI_DEFINE(handle_showmancmds, "List manager interface commands"),
 	AST_CLI_DEFINE(handle_showmanconn, "List connected manager interface users"),
-	AST_CLI_DEFINE(handle_showmaneventq, "List manager interface queued events"),
+	AST_CLI_DEFINE(handle_kickmanconn, "Kick a connected manager interface connection"),
 	AST_CLI_DEFINE(handle_showmanagers, "List configured manager users"),
 	AST_CLI_DEFINE(handle_showmanager, "Display information on a specific manager user"),
 	AST_CLI_DEFINE(handle_mandebug, "Show, enable, disable debugging of the manager code"),
@@ -9646,11 +9538,11 @@ static void manager_free_user(struct ast_manager_user *user)
 {
 	ast_free(user->a1_hash);
 	ast_free(user->secret);
-	if (user->whitefilters) {
-		ao2_t_ref(user->whitefilters, -1, "decrement ref for white container, should be last one");
+	if (user->includefilters) {
+		ao2_t_ref(user->includefilters, -1, "decrement ref for include container, should be last one");
 	}
-	if (user->blackfilters) {
-		ao2_t_ref(user->blackfilters, -1, "decrement ref for black container, should be last one");
+	if (user->excludefilters) {
+		ao2_t_ref(user->excludefilters, -1, "decrement ref for exclude container, should be last one");
 	}
 	user->acl = ast_free_acl_list(user->acl);
 	ast_variables_destroy(user->chanvars);
@@ -9664,6 +9556,12 @@ static void manager_free_user(struct ast_manager_user *user)
 static void manager_shutdown(void)
 {
 	struct ast_manager_user *user;
+
+#ifdef TEST_FRAMEWORK
+	AST_TEST_UNREGISTER(eventfilter_test_creation);
+	AST_TEST_UNREGISTER(eventfilter_test_matching);
+	AST_TEST_UNREGISTER(originate_permissions_test);
+#endif
 
 	/* This event is not actually transmitted, but causes all TCP sessions to be closed */
 	manager_event(EVENT_FLAG_SHUTDOWN, "CloseSession", "CloseSession: true\r\n");
@@ -9762,6 +9660,7 @@ static void manager_shutdown(void)
  */
 static int manager_subscriptions_init(void)
 {
+	struct ao2_container *sessions;
 	int res = 0;
 
 	rtp_topic_forwarder = stasis_forward_all(ast_rtp_topic(), manager_topic);
@@ -9781,11 +9680,26 @@ static int manager_subscriptions_init(void)
 	stasis_message_router_set_congestion_limits(stasis_router, -1,
 		6 * AST_TASKPROCESSOR_HIGH_WATER_LEVEL);
 
+	/*
+	 * The reference to sessions passes to the stasis router subscription so
+	 * no need to unref here at all. This is also invoked after creating the
+	 * sessions container so it has to exist.
+	 */
+	sessions = ao2_global_obj_ref(mgr_sessions);
+
 	stasis_message_router_set_formatters_default(stasis_router,
-		manager_default_msg_cb, NULL, STASIS_SUBSCRIPTION_FORMATTER_AMI);
+		manager_default_msg_cb, sessions, STASIS_SUBSCRIPTION_FORMATTER_AMI);
 
 	res |= stasis_message_router_add(stasis_router,
-		ast_manager_get_generic_type(), manager_generic_msg_cb, NULL);
+		ast_manager_get_generic_type(), manager_generic_msg_cb, sessions);
+
+	/*
+	 * This specific callback is solely for lifetime management of the sessions
+	 * reference. Once the subscription is finalized the reference is dropped in
+	 * the callback.
+	 */
+	res |= stasis_message_router_add(stasis_router,
+		stasis_subscription_change_type(), manager_subscription_change_msg_cb, sessions);
 
 	if (res != 0) {
 		return -1;
@@ -9853,14 +9767,14 @@ static void manager_set_defaults(void)
 
 static int __init_manager(int reload, int by_external_config)
 {
-	struct ast_config *ucfg = NULL, *cfg = NULL;
+	struct ast_config *cfg = NULL;
 	const char *val;
 	char *cat = NULL;
 	int newhttptimeout = 60;
 	struct ast_manager_user *user = NULL;
 	struct ast_variable *var;
 	struct ast_flags config_flags = { (reload && !by_external_config) ? CONFIG_FLAG_FILEUNCHANGED : 0 };
-	char a1[256];
+	char a1[337];
 	char a1_hash[256];
 	struct ast_sockaddr ami_desc_local_address_tmp;
 	struct ast_sockaddr amis_desc_local_address_tmp;
@@ -9931,11 +9845,6 @@ static int __init_manager(int reload, int by_external_config)
 		ast_cli_register_multiple(cli_manager, ARRAY_LEN(cli_manager));
 		__ast_custom_function_register(&managerclient_function, NULL);
 		ast_extension_state_add(NULL, NULL, manager_state_cb, NULL);
-
-		/* Append placeholder event so master_eventq never runs dry */
-		if (append_event("Event: Placeholder\r\n\r\n", 0)) {
-			return -1;
-		}
 
 #ifdef AST_XML_DOCS
 		temp_event_docs = ast_xmldoc_build_documentation("managerEvent");
@@ -10087,100 +9996,6 @@ static int __init_manager(int reload, int by_external_config)
 
 	AST_RWLIST_WRLOCK(&users);
 
-	/* First, get users from users.conf */
-	ucfg = ast_config_load2("users.conf", "manager", config_flags);
-	if (ucfg && (ucfg != CONFIG_STATUS_FILEUNCHANGED) && ucfg != CONFIG_STATUS_FILEINVALID) {
-		const char *hasmanager;
-		int genhasmanager = ast_true(ast_variable_retrieve(ucfg, "general", "hasmanager"));
-
-		while ((cat = ast_category_browse(ucfg, cat))) {
-			if (!strcasecmp(cat, "general")) {
-				continue;
-			}
-
-			hasmanager = ast_variable_retrieve(ucfg, cat, "hasmanager");
-			if ((!hasmanager && genhasmanager) || ast_true(hasmanager)) {
-				const char *user_secret = ast_variable_retrieve(ucfg, cat, "secret");
-				const char *user_read = ast_variable_retrieve(ucfg, cat, "read");
-				const char *user_write = ast_variable_retrieve(ucfg, cat, "write");
-				const char *user_displayconnects = ast_variable_retrieve(ucfg, cat, "displayconnects");
-				const char *user_allowmultiplelogin = ast_variable_retrieve(ucfg, cat, "allowmultiplelogin");
-				const char *user_writetimeout = ast_variable_retrieve(ucfg, cat, "writetimeout");
-
-				/* Look for an existing entry,
-				 * if none found - create one and add it to the list
-				 */
-				if (!(user = get_manager_by_name_locked(cat))) {
-					if (!(user = ast_calloc(1, sizeof(*user)))) {
-						break;
-					}
-
-					/* Copy name over */
-					ast_copy_string(user->username, cat, sizeof(user->username));
-					/* Insert into list */
-					AST_LIST_INSERT_TAIL(&users, user, list);
-					user->acl = NULL;
-					user->keep = 1;
-					user->readperm = -1;
-					user->writeperm = -1;
-					/* Default displayconnect from [general] */
-					user->displayconnects = displayconnects;
-					/* Default allowmultiplelogin from [general] */
-					user->allowmultiplelogin = allowmultiplelogin;
-					user->writetimeout = 100;
-				}
-
-				if (!user_secret) {
-					user_secret = ast_variable_retrieve(ucfg, "general", "secret");
-				}
-				if (!user_read) {
-					user_read = ast_variable_retrieve(ucfg, "general", "read");
-				}
-				if (!user_write) {
-					user_write = ast_variable_retrieve(ucfg, "general", "write");
-				}
-				if (!user_displayconnects) {
-					user_displayconnects = ast_variable_retrieve(ucfg, "general", "displayconnects");
-				}
-				if (!user_allowmultiplelogin) {
-					user_allowmultiplelogin = ast_variable_retrieve(ucfg, "general", "allowmultiplelogin");
-				}
-				if (!user_writetimeout) {
-					user_writetimeout = ast_variable_retrieve(ucfg, "general", "writetimeout");
-				}
-
-				if (!ast_strlen_zero(user_secret)) {
-					ast_free(user->secret);
-					user->secret = ast_strdup(user_secret);
-				}
-
-				if (user_read) {
-					user->readperm = get_perm(user_read);
-				}
-				if (user_write) {
-					user->writeperm = get_perm(user_write);
-				}
-				if (user_displayconnects) {
-					user->displayconnects = ast_true(user_displayconnects);
-				}
-				if (user_allowmultiplelogin) {
-					user->allowmultiplelogin = ast_true(user_allowmultiplelogin);
-				}
-				if (user_writetimeout) {
-					int value = atoi(user_writetimeout);
-					if (value < 100) {
-						ast_log(LOG_WARNING, "Invalid writetimeout value '%d' in users.conf\n", value);
-					} else {
-						user->writetimeout = value;
-					}
-				}
-			}
-		}
-		ast_config_destroy(ucfg);
-	}
-
-	/* cat is NULL here in any case */
-
 	while ((cat = ast_category_browse(cfg, cat))) {
 		struct ast_acl_list *oldacl;
 
@@ -10204,9 +10019,9 @@ static int __init_manager(int reload, int by_external_config)
 			/* Default allowmultiplelogin from [general] */
 			user->allowmultiplelogin = allowmultiplelogin;
 			user->writetimeout = 100;
-			user->whitefilters = ao2_container_alloc_list(AO2_ALLOC_OPT_LOCK_MUTEX, 0, NULL, NULL);
-			user->blackfilters = ao2_container_alloc_list(AO2_ALLOC_OPT_LOCK_MUTEX, 0, NULL, NULL);
-			if (!user->whitefilters || !user->blackfilters) {
+			user->includefilters = ao2_container_alloc_list(AO2_ALLOC_OPT_LOCK_MUTEX, 0, NULL, NULL);
+			user->excludefilters = ao2_container_alloc_list(AO2_ALLOC_OPT_LOCK_MUTEX, 0, NULL, NULL);
+			if (!user->includefilters || !user->excludefilters) {
 				manager_free_user(user);
 				break;
 			}
@@ -10214,8 +10029,8 @@ static int __init_manager(int reload, int by_external_config)
 			/* Insert into list */
 			AST_RWLIST_INSERT_TAIL(&users, user, list);
 		} else {
-			ao2_t_callback(user->whitefilters, OBJ_UNLINK | OBJ_NODATA | OBJ_MULTIPLE, NULL, NULL, "unlink all white filters");
-			ao2_t_callback(user->blackfilters, OBJ_UNLINK | OBJ_NODATA | OBJ_MULTIPLE, NULL, NULL, "unlink all black filters");
+			ao2_t_callback(user->includefilters, OBJ_UNLINK | OBJ_NODATA | OBJ_MULTIPLE, NULL, NULL, "unlink all include filters");
+			ao2_t_callback(user->excludefilters, OBJ_UNLINK | OBJ_NODATA | OBJ_MULTIPLE, NULL, NULL, "unlink all exclude filters");
 		}
 
 		/* Make sure we keep this user and don't destroy it during cleanup */
@@ -10271,9 +10086,9 @@ static int __init_manager(int reload, int by_external_config)
 						user->chanvars = tmpvar;
 					}
 				}
-			} else if (!strcasecmp(var->name, "eventfilter")) {
+			} else if (ast_begins_with(var->name, "eventfilter")) {
 				const char *value = var->value;
-				manager_add_filter(value, user->whitefilters, user->blackfilters);
+				manager_add_filter(var->name, value, user->includefilters, user->excludefilters);
 			} else {
 				ast_debug(1, "%s is an unknown option.\n", var->name);
 			}
@@ -10366,14 +10181,20 @@ static int unload_module(void)
 
 static int load_module(void)
 {
+	int rc = 0;
 	ast_register_cleanup(manager_shutdown);
-
-	return __init_manager(0, 0) ? AST_MODULE_LOAD_FAILURE : AST_MODULE_LOAD_SUCCESS;
+	rc = __init_manager(0, 0) ? AST_MODULE_LOAD_FAILURE : AST_MODULE_LOAD_SUCCESS;
+#ifdef TEST_FRAMEWORK
+	AST_TEST_REGISTER(eventfilter_test_creation);
+	AST_TEST_REGISTER(eventfilter_test_matching);
+	AST_TEST_REGISTER(originate_permissions_test);
+#endif
+	return rc;
 }
 
 static int reload_module(void)
 {
-	return __init_manager(1, 0);
+	return __init_manager(1, 0) ? AST_MODULE_LOAD_FAILURE : AST_MODULE_LOAD_SUCCESS;
 }
 
 int astman_datastore_add(struct mansession *s, struct ast_datastore *datastore)

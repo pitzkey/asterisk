@@ -30,6 +30,9 @@
 /*** DOCUMENTATION
 	<managerEvent language="en_US" name="RTCPSent">
 		<managerEventInstance class="EVENT_FLAG_REPORTING">
+			<since>
+				<version>12.0.0</version>
+			</since>
 			<synopsis>Raised when an RTCP packet is sent.</synopsis>
 			<syntax>
 				<channel_snapshot/>
@@ -109,6 +112,9 @@
 	</managerEvent>
 	<managerEvent language="en_US" name="RTCPReceived">
 		<managerEventInstance class="EVENT_FLAG_REPORTING">
+			<since>
+				<version>12.0.0</version>
+			</since>
 			<synopsis>Raised when an RTCP packet is received.</synopsis>
 			<syntax>
 				<channel_snapshot/>
@@ -226,6 +232,10 @@ struct ast_rtp_instance {
 	AST_VECTOR(, int) extmap_negotiated;
 	/*! Negotiated RTP extensions (using index based on unique id) */
 	AST_VECTOR(, struct rtp_extmap) extmap_unique_ids;
+	/*! Per-instance RTP port range start (0 means use global) */
+	unsigned int rtp_port_start;
+	/*! Per-instance RTP port range end (0 means use global) */
+	unsigned int rtp_port_end;
 };
 
 /*!
@@ -303,7 +313,7 @@ static void rtp_payload_type_dtor(void *obj)
 }
 
 static struct ast_rtp_payload_type *rtp_payload_type_alloc(struct ast_format *format,
-	int payload, int rtp_code, int primary_mapping)
+	int payload, int rtp_code, int primary_mapping, unsigned int sample_rate)
 {
 	struct ast_rtp_payload_type *type = ao2_alloc_options(
 		sizeof(*type), rtp_payload_type_dtor, AO2_ALLOC_OPT_LOCK_NOLOCK);
@@ -317,13 +327,14 @@ static struct ast_rtp_payload_type *rtp_payload_type_alloc(struct ast_format *fo
 	type->payload = payload;
 	type->rtp_code = rtp_code;
 	type->primary_mapping = primary_mapping;
+	type->sample_rate = sample_rate;
 
 	return type;
 }
 
 struct ast_rtp_payload_type *ast_rtp_engine_alloc_payload_type(void)
 {
-	return rtp_payload_type_alloc(NULL, 0, 0, 0);
+	return rtp_payload_type_alloc(NULL, 0, 0, 0, 0);
 }
 
 int ast_rtp_engine_register2(struct ast_rtp_engine *engine, struct ast_module *module)
@@ -487,10 +498,20 @@ struct ast_rtp_instance *ast_rtp_instance_new(const char *engine_name,
 		struct ast_sched_context *sched, const struct ast_sockaddr *sa,
 		void *data)
 {
+	return ast_rtp_instance_new_with_options(
+		engine_name, sched, sa, data, NULL);
+}
+
+struct ast_rtp_instance *ast_rtp_instance_new_with_options(const char *engine_name,
+		struct ast_sched_context *sched, const struct ast_sockaddr *sa,
+		void *data, const struct ast_rtp_instance_options *options)
+{
 	struct ast_sockaddr address = {{0,}};
 	struct ast_rtp_instance *instance = NULL;
 	struct ast_rtp_engine *engine = NULL;
 	struct ast_module *mod_ref;
+	unsigned int port_start = options ? options->port_start : 0;
+	unsigned int port_end = options ? options->port_end : 0;
 
 	AST_RWLIST_RDLOCK(&engines);
 
@@ -531,6 +552,10 @@ struct ast_rtp_instance *ast_rtp_instance_new(const char *engine_name,
 	ast_sockaddr_copy(&instance->local_address, sa);
 	ast_sockaddr_copy(&address, sa);
 
+	/* Set the per-instance port range before the engine allocates the transport */
+	instance->rtp_port_start = port_start;
+	instance->rtp_port_end = port_end;
+
 	if (ast_rtp_codecs_payloads_initialize(&instance->codecs)) {
 		ao2_ref(instance, -1);
 		return NULL;
@@ -544,7 +569,12 @@ struct ast_rtp_instance *ast_rtp_instance_new(const char *engine_name,
 		return NULL;
 	}
 
-	ast_debug(1, "Using engine '%s' for RTP instance '%p'\n", engine->name, instance);
+	if (port_start && port_end) {
+		ast_debug(1, "Using engine '%s' for RTP instance '%p' with port range %d-%d\n",
+			engine->name, instance, port_start, port_end);
+	} else {
+		ast_debug(1, "Using engine '%s' for RTP instance '%p'\n", engine->name, instance);
+	}
 
 	/*
 	 * And pass it off to the engine to setup
@@ -1009,6 +1039,9 @@ void ast_rtp_codecs_payloads_destroy(struct ast_rtp_codecs *codecs)
 	}
 	AST_VECTOR_FREE(&codecs->payload_mapping_tx);
 
+	ao2_t_cleanup(codecs->preferred_format, "destroying ast_rtp_codec preferred format");
+	codecs->preferred_format = NULL;
+
 	ast_rwlock_destroy(&codecs->codecs_lock);
 }
 
@@ -1085,15 +1118,16 @@ static void payload_mapping_rx_clear_primary(struct ast_rtp_codecs *codecs, stru
 /*!
  * \internal
  * \brief Put the new_type into the rx payload type mapping.
- * \since 14.0.0
+ * \since 21.0.0
  *
  * \param codecs Codecs structure to put new_type into
  * \param payload type position to replace.
  * \param new_type RTP payload mapping object to store.
+ * \param replace Clear the primary flag
  *
  * \note It is assumed that codecs is write locked before calling.
  */
-static void rtp_codecs_payload_replace_rx(struct ast_rtp_codecs *codecs, int payload, struct ast_rtp_payload_type *new_type)
+static void rtp_codecs_payload_set_rx(struct ast_rtp_codecs *codecs, int payload, struct ast_rtp_payload_type *new_type, int replace)
 {
 	ao2_ref(new_type, +1);
 	if (payload < AST_VECTOR_SIZE(&codecs->payload_mapping_rx)) {
@@ -1105,8 +1139,26 @@ static void rtp_codecs_payload_replace_rx(struct ast_rtp_codecs *codecs, int pay
 		return;
 	}
 
-	payload_mapping_rx_clear_primary(codecs, new_type);
+	if (replace)	{
+		payload_mapping_rx_clear_primary(codecs, new_type);
+	}
 }
+
+/*!
+ * \internal
+ * \brief Put the new_type into the rx payload type mapping.
+ * \since 14.0.0
+ *
+ * \param codecs Codecs structure to put new_type into
+ * \param payload type position to replace.
+ * \param new_type RTP payload mapping object to store.
+ *
+ * \note It is assumed that codecs is write locked before calling.
+ */
+static void rtp_codecs_payload_replace_rx(struct ast_rtp_codecs *codecs, int payload, struct ast_rtp_payload_type *new_type) {
+	rtp_codecs_payload_set_rx(codecs, payload, new_type, 1);
+}
+
 
 /*!
  * \internal
@@ -1180,6 +1232,9 @@ static int payload_mapping_tx_is_present(const struct ast_rtp_codecs *codecs, co
 		} else if (!current->asterisk_format && !to_match->asterisk_format) {
 			if (current->rtp_code != to_match->rtp_code) {
 				continue;
+			} else if (to_match->rtp_code == AST_RTP_DTMF && current->sample_rate != to_match->sample_rate) {
+				/* it is possible for multiple DTMF types to exist with different sample rates */
+				continue;
 			}
 		} else {
 			continue;
@@ -1189,6 +1244,16 @@ static int payload_mapping_tx_is_present(const struct ast_rtp_codecs *codecs, co
 	}
 
 	return 0;
+}
+
+int ast_rtp_payload_mapping_tx_is_present(struct ast_rtp_codecs *codecs, const struct ast_rtp_payload_type *to_match) {
+	int ret = 0;
+	if (codecs && to_match) {
+		ast_rwlock_rdlock(&codecs->codecs_lock);
+		ret = payload_mapping_tx_is_present(codecs, to_match);
+		ast_rwlock_unlock(&codecs->codecs_lock);
+	}
+	return ret;
 }
 
 /*!
@@ -1262,6 +1327,37 @@ void ast_rtp_codecs_payloads_copy(struct ast_rtp_codecs *src, struct ast_rtp_cod
 	rtp_codecs_payloads_copy_rx(src, dest, instance);
 	rtp_codecs_payloads_copy_tx(src, dest, instance);
 	dest->framing = src->framing;
+	ao2_replace(dest->preferred_format, src->preferred_format);
+	dest->preferred_dtmf_rate = src->preferred_dtmf_rate;
+	dest->preferred_dtmf_pt = src->preferred_dtmf_pt;
+
+	ast_rwlock_unlock(&src->codecs_lock);
+	ast_rwlock_unlock(&dest->codecs_lock);
+}
+
+void ast_rtp_codecs_payloads_merge(struct ast_rtp_codecs *src, struct ast_rtp_codecs *dest, struct ast_rtp_instance *instance)
+{
+	ast_rwlock_wrlock(&dest->codecs_lock);
+
+	/* Deadlock avoidance because of held write lock. */
+	while (ast_rwlock_tryrdlock(&src->codecs_lock)) {
+		ast_rwlock_unlock(&dest->codecs_lock);
+		sched_yield();
+		ast_rwlock_wrlock(&dest->codecs_lock);
+	}
+
+	/*
+	 * Unlike ast_rtp_codecs_payloads_copy(), do not clear destination tx mappings first.
+	 * For each tx payload index present in src, copy it into dest (replacing dest at that
+	 * same index). Any destination tx mappings at indexes not present in src are retained.
+	 *
+	 * This also refreshes rx mappings from src and updates dest framing, but intentionally
+	 * preserves dest preferred format and preferred DTMF settings.
+	 */
+
+	rtp_codecs_payloads_copy_rx(src, dest, instance);
+	rtp_codecs_payloads_copy_tx(src, dest, instance);
+	dest->framing = src->framing;
 
 	ast_rwlock_unlock(&src->codecs_lock);
 	ast_rwlock_unlock(&dest->codecs_lock);
@@ -1304,6 +1400,9 @@ void ast_rtp_codecs_payloads_xover(struct ast_rtp_codecs *src, struct ast_rtp_co
 	}
 
 	dest->framing = src->framing;
+	ao2_replace(dest->preferred_format, src->preferred_format);
+	dest->preferred_dtmf_rate = src->preferred_dtmf_rate;
+	dest->preferred_dtmf_pt = src->preferred_dtmf_pt;
 
 	if (src != dest) {
 		ast_rwlock_unlock(&src->codecs_lock);
@@ -1384,7 +1483,7 @@ int ast_rtp_codecs_payloads_set_rtpmap_type_rate(struct ast_rtp_codecs *codecs, 
 		 * then this not a match; if one has not been supplied, then the
 		 * rates are not compared */
 		if (sample_rate && t->sample_rate &&
-		    (sample_rate != t->sample_rate)) {
+			(sample_rate != t->sample_rate)) {
 			continue;
 		}
 
@@ -1399,6 +1498,7 @@ int ast_rtp_codecs_payloads_set_rtpmap_type_rate(struct ast_rtp_codecs *codecs, 
 		new_type->rtp_code = t->payload_type.rtp_code;
 		new_type->payload = pt;
 		new_type->primary_mapping = 1;
+		new_type->sample_rate = sample_rate;
 		if (t->payload_type.asterisk_format
 			&& ast_format_cmp(t->payload_type.format, ast_format_g726) == AST_FORMAT_CMP_EQUAL
 			&& (options & AST_RTP_OPT_G726_NONSTANDARD)) {
@@ -1457,8 +1557,21 @@ void ast_rtp_codecs_payloads_unset(struct ast_rtp_codecs *codecs, struct ast_rtp
 
 	if (payload < AST_VECTOR_SIZE(&codecs->payload_mapping_tx)) {
 		type = AST_VECTOR_GET(&codecs->payload_mapping_tx, payload);
-		ao2_cleanup(type);
-		AST_VECTOR_REPLACE(&codecs->payload_mapping_tx, payload, NULL);
+		/*
+		 * Remove the preferred format if we are unsetting its container.
+		 *
+		 * There can be empty slots in payload_mapping_tx corresponding to
+		 * dynamic payload types that haven't been seen before so we need
+		 * to check for NULL before attempting to use 'type' in the call to
+		 * ast_format_cmp.
+		 */
+		if (type) {
+			if (ast_format_cmp(type->format, codecs->preferred_format) == AST_FORMAT_CMP_EQUAL) {
+				ao2_replace(codecs->preferred_format, NULL);
+			}
+			ao2_ref(type, -1);
+			AST_VECTOR_REPLACE(&codecs->payload_mapping_tx, payload, NULL);
+		}
 	}
 
 	if (instance && instance->engine && instance->engine->payload_set) {
@@ -1511,6 +1624,50 @@ struct ast_rtp_payload_type *ast_rtp_codecs_get_payload(struct ast_rtp_codecs *c
 	}
 
 	return type;
+}
+
+struct ast_format *ast_rtp_codecs_get_preferred_format(struct ast_rtp_codecs *codecs)
+{
+	struct ast_format *format;
+	ast_rwlock_rdlock(&codecs->codecs_lock);
+	format = ao2_bump(codecs->preferred_format);
+	ast_rwlock_unlock(&codecs->codecs_lock);
+	return format;
+}
+
+int ast_rtp_codecs_set_preferred_format(struct ast_rtp_codecs *codecs, struct ast_format *format)
+{
+	ast_rwlock_wrlock(&codecs->codecs_lock);
+	ao2_replace(codecs->preferred_format, format);
+	ast_rwlock_unlock(&codecs->codecs_lock);
+	return 0;
+}
+
+int ast_rtp_codecs_get_preferred_dtmf_format_pt(struct ast_rtp_codecs *codecs)
+{
+	int pt = -1;
+	ast_rwlock_rdlock(&codecs->codecs_lock);
+	pt = codecs->preferred_dtmf_pt;
+	ast_rwlock_unlock(&codecs->codecs_lock);
+	return pt;
+}
+
+int ast_rtp_codecs_get_preferred_dtmf_format_rate(struct ast_rtp_codecs *codecs)
+{
+	int rate = -1;
+	ast_rwlock_rdlock(&codecs->codecs_lock);
+	rate = codecs->preferred_dtmf_rate;
+	ast_rwlock_unlock(&codecs->codecs_lock);
+	return rate;
+}
+
+int ast_rtp_codecs_set_preferred_dtmf_format(struct ast_rtp_codecs *codecs, int pt, int rate)
+{
+	ast_rwlock_wrlock(&codecs->codecs_lock);
+	codecs->preferred_dtmf_pt = pt;
+	codecs->preferred_dtmf_rate = rate;
+	ast_rwlock_unlock(&codecs->codecs_lock);
+	return 0;
 }
 
 int ast_rtp_codecs_payload_replace_format(struct ast_rtp_codecs *codecs, int payload, struct ast_format *format)
@@ -1825,10 +1982,11 @@ static int rtp_codecs_find_non_primary_dynamic_rx(struct ast_rtp_codecs *codecs)
  * \return Numerical payload type
  * \retval -1 if could not assign.
  */
-static int rtp_codecs_assign_payload_code_rx(struct ast_rtp_codecs *codecs, int asterisk_format, struct ast_format *format, int code, int explicit)
+static int rtp_codecs_assign_payload_code_rx(struct ast_rtp_codecs *codecs, int asterisk_format, struct ast_format *format, int code, int explicit, unsigned int sample_rate)
 {
-	int payload = code;
+	int payload = code, i;
 	struct ast_rtp_payload_type *new_type;
+	static struct ast_rtp_payload_type *ignore[AST_RTP_MAX_PT] = {0};
 
 	if (!explicit) {
 		payload = find_static_payload_type(asterisk_format, format, code);
@@ -1838,22 +1996,54 @@ static int rtp_codecs_assign_payload_code_rx(struct ast_rtp_codecs *codecs, int 
 		}
 	}
 
-	new_type = rtp_payload_type_alloc(format, payload, code, 1);
+	new_type = rtp_payload_type_alloc(format, payload, code, 1, sample_rate);
 	if (!new_type) {
 		return -1;
 	}
 
 	ast_rwlock_wrlock(&codecs->codecs_lock);
+
+	/* Go through the existing mapping to create an ignore list. */
+	for (i = 0; i < AST_VECTOR_SIZE(&codecs->payload_mapping_rx); i++) {
+		if (AST_VECTOR_GET(&codecs->payload_mapping_rx, i)) {
+			ignore[i] = static_RTP_PT[i];
+		}
+	}
+
+
 	if (payload > -1 && (payload < AST_RTP_PT_FIRST_DYNAMIC
 		|| AST_VECTOR_SIZE(&codecs->payload_mapping_rx) <= payload
 		|| !AST_VECTOR_GET(&codecs->payload_mapping_rx, payload))) {
+
 		/*
 		 * The payload type is a static assignment
 		 * or our default dynamic position is available.
 		 */
 		rtp_codecs_payload_replace_rx(codecs, payload, new_type);
+	} else if (payload > -1 && !explicit
+				/* We can either call this with the full list or the current rx list. The former
+				 * (static_RTP_PT) results in payload types skipping statically 'used' slots so you
+				 * get 101, 113...
+				 * With the latter (the built ignore list) you get what's expected 101, 102, 103 under
+				 * most circumstances, but this results in static types being replaced.  Probably fine
+				 * because we preclude the current list.
+				 */
+				&& (-1 < (payload = find_unused_payload_in_range(codecs, payload, AST_RTP_MAX_PT, ignore)))) {
+		/*
+		 * Our dynamic position is currently in use.
+		 * Try for the numerically next free one before trying
+		 * across the full range. This keeps the payload id's
+		 * in the best numerical order we can through the free
+		 * types.
+		 */
+		new_type->payload = payload;
+		/*
+		 * In this case, consider this the primary mapping for
+		 * the payload type so don't clear it. Set not replace.
+		 */
+		rtp_codecs_payload_set_rx(codecs, payload, new_type, 0);
 	} else if (!explicit && (-1 < (payload = find_unused_payload(codecs))
-		|| -1 < (payload = rtp_codecs_find_non_primary_dynamic_rx(codecs)))) {
+			|| -1 < (payload = rtp_codecs_find_non_primary_dynamic_rx(codecs)))) {
 		/*
 		 * We found the first available empty dynamic position
 		 * or we found a mapping that should no longer be
@@ -1885,6 +2075,11 @@ static int rtp_codecs_assign_payload_code_rx(struct ast_rtp_codecs *codecs, int 
 
 int ast_rtp_codecs_payload_code(struct ast_rtp_codecs *codecs, int asterisk_format, struct ast_format *format, int code)
 {
+	return ast_rtp_codecs_payload_code_sample_rate(codecs, asterisk_format, format, code, 0);
+}
+
+int ast_rtp_codecs_payload_code_sample_rate(struct ast_rtp_codecs *codecs, int asterisk_format, struct ast_format *format, int code, unsigned int sample_rate)
+{
 	struct ast_rtp_payload_type *type;
 	int idx;
 	int payload = -1;
@@ -1900,7 +2095,8 @@ int ast_rtp_codecs_payload_code(struct ast_rtp_codecs *codecs, int asterisk_form
 
 			if (!type->asterisk_format
 				&& type->primary_mapping
-				&& type->rtp_code == code) {
+				&& type->rtp_code == code
+				&& (sample_rate == 0 || type->sample_rate == sample_rate)) {
 				payload = idx;
 				break;
 			}
@@ -1926,7 +2122,7 @@ int ast_rtp_codecs_payload_code(struct ast_rtp_codecs *codecs, int asterisk_form
 
 	if (payload < 0) {
 		payload = rtp_codecs_assign_payload_code_rx(codecs, asterisk_format, format,
-			code, 0);
+			code, 0, sample_rate);
 	}
 	ast_rwlock_unlock(&static_RTP_PT_lock);
 
@@ -1935,10 +2131,15 @@ int ast_rtp_codecs_payload_code(struct ast_rtp_codecs *codecs, int asterisk_form
 
 int ast_rtp_codecs_payload_set_rx(struct ast_rtp_codecs *codecs, int code, struct ast_format *format)
 {
-	return rtp_codecs_assign_payload_code_rx(codecs, 1, format, code, 1);
+	return rtp_codecs_assign_payload_code_rx(codecs, 1, format, code, 1, 0);
 }
 
-int ast_rtp_codecs_payload_code_tx(struct ast_rtp_codecs *codecs, int asterisk_format, const struct ast_format *format, int code)
+int ast_rtp_codecs_payload_set_rx_sample_rate(struct ast_rtp_codecs *codecs, int code, struct ast_format *format, unsigned int sample_rate)
+{
+	return rtp_codecs_assign_payload_code_rx(codecs, 1, format, code, 0, sample_rate);
+}
+
+int ast_rtp_codecs_payload_code_tx_sample_rate(struct ast_rtp_codecs *codecs, int asterisk_format, const struct ast_format *format, int code, unsigned int sample_rate)
 {
 	struct ast_rtp_payload_type *type;
 	int idx;
@@ -1953,7 +2154,11 @@ int ast_rtp_codecs_payload_code_tx(struct ast_rtp_codecs *codecs, int asterisk_f
 			}
 
 			if (!type->asterisk_format
-				&& type->rtp_code == code) {
+				&& type->rtp_code == code
+				/* Multiple DTMF types share an rtp code but have different sample rates.  To ensure we have the right
+				   type we therefore need the sample rate as well as the format and code.  Other types have a fixed
+				   sample rate so this is not needed. For those pass in a sample rate of 0 or use ast_rtp_codecs_payload_code_tx. */
+				&& (sample_rate == 0 || type->sample_rate == sample_rate)) {
 				payload = idx;
 				break;
 			}
@@ -1980,9 +2185,34 @@ int ast_rtp_codecs_payload_code_tx(struct ast_rtp_codecs *codecs, int asterisk_f
 		ast_rwlock_rdlock(&static_RTP_PT_lock);
 		payload = find_static_payload_type(asterisk_format, format, code);
 		ast_rwlock_unlock(&static_RTP_PT_lock);
+
+		/*
+		 * Comfort noise is NOT used as an SDP negotiated format within Asterisk;
+		 * instead, it is used when it is not negotiated. This special case allows
+		 * its payload to be returned when not negotiated, allowing keep alive to
+		 * function as expected.
+		 */
+		if (payload == 13 && code == AST_RTP_CN) {
+			return payload;
+		}
+
+		ast_rwlock_rdlock(&codecs->codecs_lock);
+		if (payload >= 0 && payload < AST_VECTOR_SIZE(&codecs->payload_mapping_tx)){
+			type = AST_VECTOR_GET(&codecs->payload_mapping_tx, payload);
+			if (!type || (sample_rate != 0 && type->sample_rate != sample_rate)) {
+				/* Don't use the type if we can't find it or it doesn't match the supplied sample_rate */
+				payload = -1;
+			}
+		}
+		ast_rwlock_unlock(&codecs->codecs_lock);
 	}
 
 	return payload;
+}
+
+int ast_rtp_codecs_payload_code_tx(struct ast_rtp_codecs *codecs, int asterisk_format, const struct ast_format *format, int code)
+{
+	return ast_rtp_codecs_payload_code_tx_sample_rate(codecs, asterisk_format, format, code, 0);
 }
 
 int ast_rtp_codecs_find_payload_code(struct ast_rtp_codecs *codecs, int payload)
@@ -2525,14 +2755,47 @@ char *ast_rtp_instance_get_quality(struct ast_rtp_instance *instance, enum ast_r
 	return buf;
 }
 
+#define SET_STATS_VAR_HELPER(var_prefix, field) \
+({ \
+	value = ast_rtp_instance_get_quality(instance, field, quality_buf, sizeof(quality_buf)); \
+	if (value) { \
+		if (!chanvars || ast_strlen_zero(ast_var_find(chanvars, var_prefix))) { \
+			pbx_builtin_setvar_helper(chan, var_prefix, value); \
+			chanchanges++; \
+		} \
+		if (bridge) { \
+			if (!bridgevars || ast_strlen_zero(ast_var_find(bridgevars, var_prefix "BRIDGED"))) { \
+				pbx_builtin_setvar_helper(bridge, var_prefix "BRIDGED", value); \
+				bridgechanges++; \
+			} \
+		} \
+	} \
+})
+
+/*!
+ * \internal
+ *
+ * \warning Absolutely _NO_ channel locks should be held before calling this function.
+ * If the channel is in a bridge, ast_rtp_instance_set_stats_vars() will
+ * attempt to lock the bridge peer as well as this channel.  This can cause
+ * a lock inversion if we already have this channel locked and another
+ * thread tries to set bridge variables on the peer because it will have
+ * locked the peer first, then this channel.  For this reason, we must
+ * NOT have the channel locked when we call ast_rtp_instance_set_stats_vars().
+ */
 void ast_rtp_instance_set_stats_vars(struct ast_channel *chan, struct ast_rtp_instance *instance)
 {
 	char quality_buf[AST_MAX_USER_FIELD];
-	char *quality;
+	char *value;
 	struct ast_channel *bridge;
+	struct varshead *chanvars = ast_channel_varshead(chan);
+	struct varshead *bridgevars = NULL;
+	int chanchanges = 0;
+	int bridgechanges = 0;
 
 	bridge = ast_channel_bridge_peer(chan);
 	if (bridge) {
+		bridgevars = ast_channel_varshead(bridge);
 		ast_channel_lock_both(chan, bridge);
 		ast_channel_stage_snapshot(bridge);
 	} else {
@@ -2540,55 +2803,28 @@ void ast_rtp_instance_set_stats_vars(struct ast_channel *chan, struct ast_rtp_in
 	}
 	ast_channel_stage_snapshot(chan);
 
-	quality = ast_rtp_instance_get_quality(instance, AST_RTP_INSTANCE_STAT_FIELD_QUALITY,
-		quality_buf, sizeof(quality_buf));
-	if (quality) {
-		pbx_builtin_setvar_helper(chan, "RTPAUDIOQOS", quality);
-		if (bridge) {
-			pbx_builtin_setvar_helper(bridge, "RTPAUDIOQOSBRIDGED", quality);
-		}
-	}
+	SET_STATS_VAR_HELPER("RTPAUDIOQOS", AST_RTP_INSTANCE_STAT_FIELD_QUALITY);
 
-	quality = ast_rtp_instance_get_quality(instance,
-		AST_RTP_INSTANCE_STAT_FIELD_QUALITY_JITTER, quality_buf, sizeof(quality_buf));
-	if (quality) {
-		pbx_builtin_setvar_helper(chan, "RTPAUDIOQOSJITTER", quality);
-		if (bridge) {
-			pbx_builtin_setvar_helper(bridge, "RTPAUDIOQOSJITTERBRIDGED", quality);
-		}
-	}
+	SET_STATS_VAR_HELPER("RTPAUDIOQOSJITTER", AST_RTP_INSTANCE_STAT_FIELD_QUALITY_JITTER);
 
-	quality = ast_rtp_instance_get_quality(instance,
-		AST_RTP_INSTANCE_STAT_FIELD_QUALITY_LOSS, quality_buf, sizeof(quality_buf));
-	if (quality) {
-		pbx_builtin_setvar_helper(chan, "RTPAUDIOQOSLOSS", quality);
-		if (bridge) {
-			pbx_builtin_setvar_helper(bridge, "RTPAUDIOQOSLOSSBRIDGED", quality);
-		}
-	}
+	SET_STATS_VAR_HELPER("RTPAUDIOQOSLOSS", AST_RTP_INSTANCE_STAT_FIELD_QUALITY_LOSS);
 
-	quality = ast_rtp_instance_get_quality(instance,
-		AST_RTP_INSTANCE_STAT_FIELD_QUALITY_RTT, quality_buf, sizeof(quality_buf));
-	if (quality) {
-		pbx_builtin_setvar_helper(chan, "RTPAUDIOQOSRTT", quality);
-		if (bridge) {
-			pbx_builtin_setvar_helper(bridge, "RTPAUDIOQOSRTTBRIDGED", quality);
-		}
-	}
+	SET_STATS_VAR_HELPER("RTPAUDIOQOSRTT", AST_RTP_INSTANCE_STAT_FIELD_QUALITY_RTT);
 
-	quality = ast_rtp_instance_get_quality(instance,
-		AST_RTP_INSTANCE_STAT_FIELD_QUALITY_MES, quality_buf, sizeof(quality_buf));
-	if (quality) {
-		pbx_builtin_setvar_helper(chan, "RTPAUDIOQOSMES", quality);
-		if (bridge) {
-			pbx_builtin_setvar_helper(bridge, "RTPAUDIOQOSMESBRIDGED", quality);
-		}
-	}
+	SET_STATS_VAR_HELPER("RTPAUDIOQOSMES", AST_RTP_INSTANCE_STAT_FIELD_QUALITY_MES);
 
-	ast_channel_stage_snapshot_done(chan);
+	if (chanchanges) {
+		ast_channel_stage_snapshot_done(chan);
+	} else {
+		ast_clear_flag(ast_channel_flags(chan), AST_FLAG_SNAPSHOT_STAGE);
+	}
 	ast_channel_unlock(chan);
 	if (bridge) {
-		ast_channel_stage_snapshot_done(bridge);
+		if (bridgechanges) {
+			ast_channel_stage_snapshot_done(bridge);
+		} else {
+			ast_clear_flag(ast_channel_flags(bridge), AST_FLAG_SNAPSHOT_STAGE);
+		}
 		ast_channel_unlock(bridge);
 		ast_channel_unref(bridge);
 	}
@@ -2732,6 +2968,16 @@ int ast_rtp_instance_get_hold_timeout(struct ast_rtp_instance *instance)
 int ast_rtp_instance_get_keepalive(struct ast_rtp_instance *instance)
 {
 	return instance->keepalive;
+}
+
+unsigned int ast_rtp_instance_get_port_start(struct ast_rtp_instance *instance)
+{
+	return instance->rtp_port_start;
+}
+
+unsigned int ast_rtp_instance_get_port_end(struct ast_rtp_instance *instance)
+{
+	return instance->rtp_port_end;
 }
 
 struct ast_rtp_engine *ast_rtp_instance_get_engine(struct ast_rtp_instance *instance)
@@ -3255,7 +3501,7 @@ static void add_static_payload(int payload, struct ast_format *format, int rtp_c
 		}
 	}
 
-	type = rtp_payload_type_alloc(format, payload, rtp_code, 1);
+	type = rtp_payload_type_alloc(format, payload, rtp_code, 1, 0);
 	if (type) {
 		ao2_cleanup(static_RTP_PT[payload]);
 		static_RTP_PT[payload] = type;
@@ -3624,6 +3870,11 @@ uintmax_t ast_debug_category_ice_id(void)
 	return debug_category_ice_id;
 }
 
+/*!
+ * \internal
+ * \brief Shutdown the RTP engine
+ * This function will not get called if any module fails to unload.
+ */
 static void rtp_engine_shutdown(void)
 {
 	int x;
@@ -3648,7 +3899,15 @@ static void rtp_engine_shutdown(void)
 	}
 	mime_types_len = 0;
 	ast_rwlock_unlock(&mime_types_lock);
+}
 
+/*!
+ * \internal
+ * \brief Unregister the debug categories
+ * This function will always get called even if any module fails to unload.
+ */
+static void rtp_engine_atexit(void)
+{
 	ast_debug_category_unregister(AST_LOG_CATEGORY_ICE);
 
 	ast_debug_category_unregister(AST_LOG_CATEGORY_DTLS_PACKET);
@@ -3704,7 +3963,12 @@ int ast_rtp_engine_init(void)
 	/* this is the sample rate listed in the RTP profile for the G.722 codec, *NOT* the actual sample rate of the media stream */
 	set_next_mime_type(ast_format_g722, 0, "audio", "G722", 8000);
 	set_next_mime_type(ast_format_g726_aal2, 0, "audio", "AAL2-G726-32", 8000);
+	/* we need all possible dtmf/bitrate combinations or ast_rtp_codecs_payloads_set_rtpmap_type_rate will not examine it */
 	set_next_mime_type(NULL, AST_RTP_DTMF, "audio", "telephone-event", 8000);
+	set_next_mime_type(NULL, AST_RTP_DTMF, "audio", "telephone-event", 16000);
+	set_next_mime_type(NULL, AST_RTP_DTMF, "audio", "telephone-event", 24000);
+	set_next_mime_type(NULL, AST_RTP_DTMF, "audio", "telephone-event", 32000);
+	set_next_mime_type(NULL, AST_RTP_DTMF, "audio", "telephone-event", 48000);
 	set_next_mime_type(NULL, AST_RTP_CISCO_DTMF, "audio", "cisco-telephone-event", 8000);
 	set_next_mime_type(NULL, AST_RTP_CN, "audio", "CN", 8000);
 	set_next_mime_type(ast_format_jpeg, 0, "video", "JPEG", 90000);
@@ -3793,6 +4057,16 @@ int ast_rtp_engine_init(void)
 	debug_category_dtls_id = ast_debug_category_register(AST_LOG_CATEGORY_DTLS);
 	debug_category_dtls_packet_id = ast_debug_category_register(AST_LOG_CATEGORY_DTLS_PACKET);
 	debug_category_ice_id = ast_debug_category_register(AST_LOG_CATEGORY_ICE);
+
+	/*
+	 * Normnally a core module should call ast_register_cleanup,
+	 * which doesn't run if any module fails to unload.  This
+	 * prevents resources being pulled out from under a running
+	 * module and possibly causing a segfault.  In this case however,
+	 * the only thing we're cleaning up are the registrations of the
+	 * debug categories.
+	 */
+	ast_register_atexit(rtp_engine_atexit);
 
 	return 0;
 }

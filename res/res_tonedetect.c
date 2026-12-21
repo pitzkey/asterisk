@@ -39,6 +39,7 @@
 #include "asterisk/channel.h"
 #include "asterisk/dsp.h"
 #include "asterisk/pbx.h"
+#include "asterisk/stasis_channels.h"
 #include "asterisk/audiohook.h"
 #include "asterisk/app.h"
 #include "asterisk/indications.h"
@@ -49,7 +50,6 @@
 		<since>
 			<version>16.21.0</version>
 			<version>18.7.0</version>
-			<version>19.0.0</version>
 		</since>
 		<synopsis>
 			Wait for tone
@@ -85,14 +85,14 @@
 		<description>
 			<para>Waits for a single-frequency tone to be detected before dialplan execution continues.</para>
 			<variablelist>
-			<variable name="WAITFORTONESTATUS">
-				<para>This indicates the result of the wait.</para>
-				<value name="SUCCESS"/>
-				<value name="ERROR"/>
-				<value name="TIMEOUT"/>
-				<value name="HANGUP"/>
-			</variable>
-		</variablelist>
+				<variable name="WAITFORTONESTATUS">
+					<para>This indicates the result of the wait.</para>
+					<value name="SUCCESS"/>
+					<value name="ERROR"/>
+					<value name="TIMEOUT"/>
+					<value name="HANGUP"/>
+				</variable>
+			</variablelist>
 		</description>
 		<see-also>
 			<ref type="application">PlayTones</ref>
@@ -136,43 +136,43 @@
 			Unlike a conventional scanner, this is not currently capable of
 			scanning for modem carriers.</para>
 			<variablelist>
-			<variable name="TONESCANSTATUS">
-				This indicates the result of the scan.
-				<value name="RINGING">
-					Audible ringback tone
-				</value>
-				<value name="BUSY">
-					Busy tone
-				</value>
-				<value name="SIT">
-					Special Information Tones
-				</value>
-				<value name="VOICE">
-					Human voice detected
-				</value>
-				<value name="DTMF">
-					DTMF digit
-				</value>
-				<value name="FAX">
-					Fax (answering)
-				</value>
-				<value name="MODEM">
-					Modem (answering)
-				</value>
-				<value name="DIALTONE">
-					Dial tone
-				</value>
-				<value name="NUT">
-					UK Number Unobtainable tone
-				</value>
-				<value name="TIMEOUT">
-					Timeout reached before any positive detection
-				</value>
-				<value name="HANGUP">
-					Caller hung up before any positive detection
-				</value>
-			</variable>
-		</variablelist>
+				<variable name="TONESCANSTATUS">
+					This indicates the result of the scan.
+					<value name="RINGING">
+						Audible ringback tone
+					</value>
+					<value name="BUSY">
+						Busy tone
+					</value>
+					<value name="SIT">
+						Special Information Tones
+					</value>
+					<value name="VOICE">
+						Human voice detected
+					</value>
+					<value name="DTMF">
+						DTMF digit
+					</value>
+					<value name="FAX">
+						Fax (answering)
+					</value>
+					<value name="MODEM">
+						Modem (answering)
+					</value>
+					<value name="DIALTONE">
+						Dial tone
+					</value>
+					<value name="NUT">
+						UK Number Unobtainable tone
+					</value>
+					<value name="TIMEOUT">
+						Timeout reached before any positive detection
+					</value>
+					<value name="HANGUP">
+						Caller hung up before any positive detection
+					</value>
+				</variable>
+			</variablelist>
 		</description>
 		<see-also>
 			<ref type="application">WaitForTone</ref>
@@ -182,7 +182,6 @@
 		<since>
 			<version>16.21.0</version>
 			<version>18.7.0</version>
-			<version>19.0.0</version>
 		</since>
 		<synopsis>
 			Asynchronously detects a tone
@@ -215,13 +214,16 @@
 					<option name="d">
 						<para>Custom decibel threshold to use. Default is 16.</para>
 					</option>
+					<option name="e">
+						<para>Automatically end detection after desired number of hits (as specified in the <literal>n</literal> option.</para>
+					</option>
 					<option name="g">
 						<para>Go to the specified context,exten,priority if tone is received on this channel.
-						Detection will not end automatically.</para>
+						Detection will not end automatically, unless the <literal>e</literal> option is also specified.</para>
 					</option>
 					<option name="h">
 						<para>Go to the specified context,exten,priority if tone is transmitted on this channel.
-						Detection will not end automatically.</para>
+						Detection will not end automatically, unless the <literal>e</literal> option is also specified.</para>
 					</option>
 					<option name="n">
 						<para>Number of times the tone should be detected (subject to the
@@ -280,9 +282,11 @@ struct detect_information {
 	int db;
 	char *gototx;
 	char *gotorx;
-	unsigned short int squelch;
-	unsigned short int tx;
-	unsigned short int rx;
+	unsigned int squelch:1;
+	unsigned int tx:1;
+	unsigned int rx:1;
+	unsigned int autoend:1;
+	unsigned int matchmet:1;
 	int txcount;
 	int rxcount;
 	int hitsrequired;
@@ -302,6 +306,7 @@ enum td_opts {
 	OPT_BUSY = (1 << 10),
 	OPT_DIALTONE = (1 << 11),
 	OPT_RINGING = (1 << 12),
+	OPT_AUTOEND = (1 << 13),
 };
 
 enum {
@@ -318,6 +323,7 @@ AST_APP_OPTIONS(td_opts, {
 	AST_APP_OPTION('b', OPT_BUSY),
 	AST_APP_OPTION('c', OPT_DIALTONE),
 	AST_APP_OPTION_ARG('d', OPT_DECIBEL, OPT_ARG_DECIBEL),
+	AST_APP_OPTION('e', OPT_AUTOEND),
 	AST_APP_OPTION_ARG('g', OPT_GOTO_RX, OPT_ARG_GOTO_RX),
 	AST_APP_OPTION_ARG('h', OPT_GOTO_TX, OPT_ARG_GOTO_TX),
 	AST_APP_OPTION_ARG('n', OPT_HITS_REQ, OPT_ARG_HITS_REQ),
@@ -355,6 +361,7 @@ static int detect_callback(struct ast_audiohook *audiohook, struct ast_channel *
 {
 	struct ast_datastore *datastore = NULL;
 	struct detect_information *di = NULL;
+	struct stasis_message *message;
 	int match = 0;
 
 	/* If the audiohook is stopping it means the channel is shutting down.... but we let the datastore destroy take care of it */
@@ -370,6 +377,14 @@ static int detect_callback(struct ast_audiohook *audiohook, struct ast_channel *
 	di = datastore->data;
 
 	if (!frame || frame->frametype != AST_FRAME_VOICE) {
+		return 0;
+	}
+
+	/* If we've detected a match, it is very likely that we could detect additional matches,
+	 * which is a problem if the 'g' or 'h' options were used to trigger a redirect,
+	 * since if we detect again before disabling TONE_DETECT, we could redirect multiple times.
+	 * If we don't need to detect anything further, just exit early until the user disables it. */
+	if (di->matchmet && di->autoend) {
 		return 0;
 	}
 
@@ -394,6 +409,16 @@ static int detect_callback(struct ast_audiohook *audiohook, struct ast_channel *
 			}
 			ast_debug(1, "TONE_DETECT just got a hit (#%d in this direction, waiting for %d total)\n", now, di->hitsrequired);
 			if (now >= di->hitsrequired) {
+				message = ast_channel_blob_create_from_cache(ast_channel_uniqueid(chan), ast_channel_tone_detect(), NULL);
+
+				if (!message) {
+					ast_log(LOG_ERROR, "Unable to publish tone detected event for ARI on channel '%s'", ast_channel_name(chan));
+				} else {
+					stasis_publish(ast_channel_topic(chan), message);
+					ao2_ref(message, -1);
+				}
+
+				di->matchmet = 1;
 				if (direction == AST_AUDIOHOOK_DIRECTION_READ && di->gotorx) {
 					ast_async_parseable_goto(chan, di->gotorx);
 				} else if (di->gototx) {
@@ -715,7 +740,8 @@ static int detect_write(struct ast_channel *chan, const char *cmd, char *data, c
 	}
 	di->db = db;
 	di->hitsrequired = hitsrequired;
-	di->squelch = ast_test_flag(&flags, OPT_SQUELCH);
+	di->squelch = ast_test_flag(&flags, OPT_SQUELCH) ? 1 : 0;
+	di->autoend = ast_test_flag(&flags, OPT_AUTOEND) ? 1 : 0;
 	di->tx = 1;
 	di->rx = 1;
 	if (ast_strlen_zero(args.options) || ast_test_flag(&flags, OPT_TX)) {
@@ -1024,7 +1050,7 @@ static int scan_exec(struct ast_channel *chan, const char *data)
 	ast_dsp_free(dsp);
 	if (dsp2) {
 		ast_dsp_free(dsp2);
-        }
+	}
 
 	return 0;
 }

@@ -46,6 +46,7 @@ struct ast_iostream {
 	int rbuflen;
 	char *rbufhead;
 	char rbuf[2048];
+	char *sni_hostname;
 };
 
 #if defined(DO_SSL)
@@ -105,6 +106,11 @@ void ast_iostream_nonblock(struct ast_iostream *stream)
 	ast_fd_set_flags(stream->fd, O_NONBLOCK);
 }
 
+void ast_iostream_blocking(struct ast_iostream *stream)
+{
+	ast_fd_clear_flags(stream->fd, O_NONBLOCK);
+}
+
 SSL *ast_iostream_get_ssl(struct ast_iostream *stream)
 {
 	return stream->ssl;
@@ -150,6 +156,16 @@ void ast_iostream_set_exclusive_input(struct ast_iostream *stream, int exclusive
 	ast_assert(stream != NULL);
 
 	stream->exclusive_input = exclusive_input;
+}
+
+int ast_iostream_set_sni_hostname(struct ast_iostream *stream, const char *sni_hostname)
+{
+	ast_assert(stream != NULL);
+
+	ast_free(stream->sni_hostname);
+	stream->sni_hostname = ast_strdup(sni_hostname);
+
+	return stream->sni_hostname ? 0 : -1;
 }
 
 static ssize_t iostream_read(struct ast_iostream *stream, void *buf, size_t size)
@@ -591,13 +607,9 @@ int ast_iostream_close(struct ast_iostream *stream)
 
 static void iostream_dtor(void *cookie)
 {
-#ifdef AST_DEVMODE
-	/* Since the ast_assert below is the only one using stream,
-	 * and ast_assert is only available with AST_DEVMODE, we
-	 * put this in a conditional to avoid compiler warnings. */
 	struct ast_iostream *stream = cookie;
-#endif
 
+	ast_free(stream->sni_hostname);
 	ast_assert(stream->fd == -1);
 }
 
@@ -623,6 +635,9 @@ int ast_iostream_start_tls(struct ast_iostream **pstream, SSL_CTX *ssl_ctx, int 
 	struct ast_iostream *stream = *pstream;
 	int (*ssl_setup)(SSL *) = client ? SSL_connect : SSL_accept;
 	int res;
+	struct timeval rcv_timeout, snd_timeout;
+	struct timeval timeout;
+	socklen_t len;
 
 	stream->ssl = SSL_new(ssl_ctx);
 	if (!stream->ssl) {
@@ -639,6 +654,27 @@ int ast_iostream_start_tls(struct ast_iostream **pstream, SSL_CTX *ssl_ctx, int 
 	 */
 	SSL_set_fd(stream->ssl, stream->fd);
 
+	if (client && !ast_strlen_zero(stream->sni_hostname)) {
+		if (!SSL_set_tlsext_host_name(stream->ssl, stream->sni_hostname)) {
+			ast_log(LOG_ERROR, "Unable to set SNI hostname '%s'\n",
+				stream->sni_hostname);
+			errno = EIO;
+			return -1;
+		}
+	}
+
+	/* Get current socket timeout values */
+	len = sizeof(rcv_timeout);
+	getsockopt(stream->fd, SOL_SOCKET, SO_RCVTIMEO, &rcv_timeout, &len);
+	len = sizeof(snd_timeout);
+	getsockopt(stream->fd, SOL_SOCKET, SO_SNDTIMEO, &snd_timeout, &len);
+
+	/* Set socket timeout for SSL handshake to prevent hanging connections and allow SSL handshake to timeout */
+	timeout.tv_sec = 30;  /* 30 second timeout for SSL handshake */
+	timeout.tv_usec = 0;
+	setsockopt(stream->fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+	setsockopt(stream->fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+
 	res = ssl_setup(stream->ssl);
 	if (res <= 0) {
 		int sslerr = SSL_get_error(stream->ssl, res);
@@ -649,6 +685,10 @@ int ast_iostream_start_tls(struct ast_iostream **pstream, SSL_CTX *ssl_ctx, int 
 		errno = EIO;
 		return -1;
 	}
+
+	/* Restore socket timeouts from SSL handshake */
+	setsockopt(stream->fd, SOL_SOCKET, SO_RCVTIMEO, &rcv_timeout, sizeof(rcv_timeout));
+	setsockopt(stream->fd, SOL_SOCKET, SO_SNDTIMEO, &snd_timeout, sizeof(snd_timeout));
 
 	return 0;
 #else
